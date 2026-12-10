@@ -128,52 +128,6 @@ def ca_symbols(key):
     return picks
 
 
-TOP = {  # name: (Binance symbol, OKX base candidates)
-    "Gold": ("XAUUSDT", ["XAU"]),
-    "Silver": ("XAGUSDT", ["XAG"]),
-    "WTI Crude": ("CLUSDT", ["CL", "WTI", "USOIL"]),
-    "Bitcoin": ("BTCUSDT", ["BTC"]),
-    "Ethereum": ("ETHUSDT", ["ETH"]),
-}
-
-
-@st.cache_data(ttl=240)
-def top_ratio(name):
-    """Top traders' long/short POSITION ratio (big accounts, weighted by size).
-    Binance first; OKX if Binance blocks the server. Returns (now, 4h_ago, source) or None."""
-    sym, okx_bases = TOP[name]
-    try:
-        d = get("https://fapi.binance.com/futures/data/topLongShortPositionRatio",
-                symbol=sym, period="15m", limit=17)
-        if d:
-            return float(d[-1]["longShortRatio"]), float(d[0]["longShortRatio"]), "Binance"
-    except Exception:
-        pass
-    for base in okx_bases:
-        try:
-            d = get("https://www.okx.com/api/v5/rubik/stat/contracts/long-short-position-ratio-contract-top-trader",
-                    instId=f"{base}-USDT-SWAP", period="5m", limit=49).get("data") or []
-            if d:  # newest first: [ts, ratio]
-                return float(d[0][1]), float(d[-1][1]), "OKX"
-        except Exception:
-            continue
-    return None
-
-
-def gap_signal(retail, top):
-    if retail is None or top is None:
-        return ""
-    if retail >= 1 and top < 1:
-        return "Retail long, big money short"
-    if retail < 1 and top >= 1:
-        return "Retail short, big money long"
-    if retail >= 1.5 * top:
-        return "Retail far more bullish"
-    if top >= 1.5 * retail:
-        return "Big money far more bullish"
-    return "Aligned"
-
-
 @st.cache_data(ttl=240)
 def ca_live(key, symbols):
     now = int(datetime.now(timezone.utc).timestamp())
@@ -246,19 +200,8 @@ def coinalyze_section(key):
             row["Short %"] = round(l[-1]["s"], 1)
             row["L/S now"] = round(l[-1]["r"], 2)
             row["L/S 4h ago"] = round(l[0]["r"], 2)
-        t = top_ratio(name)
-        row["Top traders L/S"] = round(t[0], 2) if t else None
-        row["Top 4h ago"] = round(t[1], 2) if t else None
-        row["Top source"] = t[2] if t else "n/a"
-        same = t is not None and t[2].lower() in ex.lower()
-        row["Retail vs big money"] = (gap_signal(row.get("L/S now"), t[0]) if same
-                                      else "Not comparable (different exchanges)" if t else "")
         rows.append(row)
     st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch')
-    st.caption("L/S = all accounts (mostly retail). Top traders L/S = biggest accounts' positions, weighted by size. "
-               "A gap between the two shows where big money disagrees with the crowd. "
-               "Top traders comes from OKX when Binance blocks this server; OKX traders are a different crowd, "
-               "so read that column on its own.")
     with st.expander("4-hour charts"):
         for name, (sym, ex) in picks.items():
             o, l = oi.get(sym, []), ls.get(sym, [])
