@@ -246,15 +246,20 @@ def lean(ls):
 def summary_rows(key):
     multi = ca_multi(key) if key else {}
     syms = tuple(sym for v in multi.values() for sym, _ in v)
-    ls = ca_live(key, syms)[1] if syms else {}
+    oi, ls = ca_live(key, syms) if syms else ({}, {})
     rows = []
     for asset, code, _ in SUMMARY:
         srcs = []
         for sym, ex in multi.get(asset, []):
             h = ls.get(sym) or []
+            o = oi.get(sym) or []
             if h:
-                srcs.append({"Source": f"{ex} perp (all traders)", "Long %": h[-1]["l"], "Short %": h[-1]["s"],
-                             "L/S": h[-1]["r"], "Updates": "Live"})
+                x = {"Source": f"{ex} perp (all traders)", "Long %": h[-1]["l"], "Short %": h[-1]["s"],
+                     "L/S": h[-1]["r"], "Updates": "Live"}
+                if o and o[0]["c"]:
+                    x["OI"] = o[-1]["c"]
+                    x["OI 4h %"] = (o[-1]["c"] / o[0]["c"] - 1) * 100
+                srcs.append(x)
         if code:
             try:
                 c = cot(code).iloc[0]
@@ -282,17 +287,26 @@ def summary_rows(key):
 
 def summary_html(rows):
     color = {"Long": "#16a34a", "Short": "#dc2626", "Neutral": "#ca8a04", "Mixed": "#ca8a04"}
-    head = "".join(f"<th>{h}</th>" for h in ["Asset", "Source", "Long %", "Short %", "L/S", "Lean", "Updates"])
+    head = "".join(f"<th>{h}</th>" for h in ["Asset", "Source", "Long %", "Short %", "L/S", "Lean",
+                                               "Open interest", "OI last 4h", "Updates"])
     body = []
     for r in rows:
         f = lambda k, fmt: (fmt.format(r[k]) if r.get(k) is not None else "")
         ln = r.get("Lean", "")
         c = color.get(ln.split(" ")[0], "inherit")
         cls = ' class="verdict"' if r["kind"] == "verdict" else (' class="first"' if r["Asset"] else "")
+        oi_txt = usd(r["OI"]) if r.get("OI") is not None else ""
+        ch = r.get("OI 4h %")
+        if ch is None:
+            chg = ""
+        elif ch >= 0:
+            chg = f"<span style='color:#16a34a;font-weight:700'>&#9650; Up {ch:+.2f}%</span>"
+        else:
+            chg = f"<span style='color:#dc2626;font-weight:700'>&#9660; Down {ch:+.2f}%</span>"
         body.append(f"<tr{cls}><td><b>{r['Asset']}</b></td><td>{r['Source']}</td>"
                     f"<td>{f('Long %', '{:.1f}')}</td><td>{f('Short %', '{:.1f}')}</td>"
                     f"<td>{f('L/S', '{:.2f}')}</td><td style='color:{c};font-weight:700'>{ln}</td>"
-                    f"<td>{r.get('Updates', '')}</td></tr>")
+                    f"<td>{oi_txt}</td><td>{chg}</td><td>{r.get('Updates', '')}</td></tr>")
     return ("<style>.sumtbl{width:100%;border-collapse:collapse;font-size:21px}"
             ".sumtbl th{font-size:18px;text-align:left;padding:10px 12px;border-bottom:2px solid #888}"
             ".sumtbl td{padding:8px 12px;border-bottom:1px solid rgba(128,128,128,.25)}"
@@ -309,7 +323,8 @@ def summary_section(key):
         st.warning(f"Summary unavailable: {e}")
     st.caption("Crypto: Binance only. Gold, silver, WTI: Binance, Bybit and OKX perps (live, all traders) plus "
                "COMEX/NYMEX funds (weekly). Lean: L/S above 1.1 = Long, below 0.9 = Short. "
-               "Verdict = what most sources say. Not investment advice.")
+               "Verdict = what most sources say. Open interest = live, from Coinalyze; "
+               "OI last 4h = whether open positions grew or shrank over the last 4 hours. Not investment advice.")
     st.divider()
 
 
