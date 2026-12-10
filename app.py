@@ -250,11 +250,15 @@ def coinalyze_section(key):
         row["Top traders L/S"] = round(t[0], 2) if t else None
         row["Top 4h ago"] = round(t[1], 2) if t else None
         row["Top source"] = t[2] if t else "n/a"
-        row["Retail vs big money"] = gap_signal(row.get("L/S now"), t[0] if t else None)
+        same = t is not None and t[2].lower() in ex.lower()
+        row["Retail vs big money"] = (gap_signal(row.get("L/S now"), t[0]) if same
+                                      else "Not comparable (different exchanges)" if t else "")
         rows.append(row)
     st.dataframe(pd.DataFrame(rows), hide_index=True, width='stretch')
     st.caption("L/S = all accounts (mostly retail). Top traders L/S = biggest accounts' positions, weighted by size. "
-               "A gap between the two shows where big money disagrees with the crowd.")
+               "A gap between the two shows where big money disagrees with the crowd. "
+               "Top traders comes from OKX when Binance blocks this server; OKX traders are a different crowd, "
+               "so read that column on its own.")
     with st.expander("4-hour charts"):
         for name, (sym, ex) in picks.items():
             o, l = oi.get(sym, []), ls.get(sym, [])
