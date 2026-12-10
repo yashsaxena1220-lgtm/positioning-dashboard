@@ -23,8 +23,11 @@ COMMOD = {  # name: (CME product id or None, CFTC code, COT report)
     "Gold (COMEX GC)": (437, "088691", "disagg"),
     "Silver (COMEX SI)": (458, "084691", "disagg"),
     "WTI Crude (NYMEX CL)": (425, "067651", "disagg"),
-    "Bitcoin (CME BTC)": (None, "133741", "tff"),
-    "Ether (CME ETH)": (None, "146021", "tff"),
+}
+# CME crypto: (standard code, contract size), (micro code, contract size), coin
+CME_CRYPTO = {
+    "Bitcoin (CME BTC + Micro)": (("133741", 5.0), ("133742", 0.1), "BTC"),
+    "Ether (CME ETH + Micro)": (("146021", 50.0), ("146022", 0.1), "ETH"),
 }
 # Commodities: managed money (funds). Crypto: leveraged funds (hedge funds), from Traders in Financial Futures.
 COT_SRC = {
@@ -172,6 +175,28 @@ def cot(code, report="disagg"):
     return pd.DataFrame(out)
 
 
+@st.cache_data(ttl=300)
+def spot(ccy):
+    try:
+        return float(get("https://fapi.binance.com/fapi/v1/ticker/price", symbol=f"{ccy}USDT")["price"])
+    except Exception:
+        return float(get("https://www.okx.com/api/v5/market/ticker", instId=f"{ccy}-USDT-SWAP")["data"][0]["last"])
+
+
+@st.cache_data(ttl=3600)
+def cme_crypto_usd(std, micro, ccy):
+    """Weekly CME open interest and hedge-fund positions, standard + micro contracts, in USD at today's price."""
+    price = spot(ccy)
+    parts = []
+    for code, size in (std, micro):
+        df = cot(code, "tff").set_index("date")
+        parts.append(df[["total_oi", "funds_long", "funds_short"]] * size)
+    coins = parts[0].add(parts[1], fill_value=0).sort_index(ascending=False)
+    out = coins * price
+    out["ls"] = coins["funds_long"] / coins["funds_short"]
+    return out.reset_index(), price
+
+
 def usd(x):
     for u, d in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
         if x >= d:
@@ -299,4 +324,19 @@ for name, (pid, code, report) in COMMOD.items():
             a.metric("CME open interest", "n/a")
         b.error(f"COT error: {e}")
 
-st.caption("Data: Binance / OKX public APIs, CME Group, CFTC. Not investment advice.")
+for name, (std, micro, ccy) in CME_CRYPTO.items():
+    st.markdown(f"**{name}**")
+    a, b, c, d = st.columns(4)
+    try:
+        df, price = cme_crypto_usd(std, micro, ccy)
+        cur, prev = df.iloc[0], df.iloc[1]
+        a.metric("CME open interest", usd(cur.total_oi), f"{'+' if cur.total_oi >= prev.total_oi else '-'}{usd(abs(cur.total_oi - prev.total_oi))} wk")
+        b.metric("Hedge funds long", usd(cur.funds_long), f"{(cur.funds_long / prev.funds_long - 1) * 100:+.1f}% wk")
+        c.metric("Hedge funds short", usd(cur.funds_short), f"{(cur.funds_short / prev.funds_short - 1) * 100:+.1f}% wk")
+        d.metric("Hedge funds L/S", f"{cur.ls:.2f}", f"{cur.ls - prev.ls:+.2f} wk")
+        d.caption(f"COT as of {cur.date} · {ccy} at ${price:,.0f}")
+    except Exception as e:
+        b.error(f"COT error: {e}")
+
+st.caption("CME crypto values: standard + micro contracts, converted to USD at today's price. "
+           "Data: Binance / OKX public APIs, Coinalyze, CME Group, CFTC. Not investment advice.")
