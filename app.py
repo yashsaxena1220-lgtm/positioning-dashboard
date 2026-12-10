@@ -19,10 +19,17 @@ UA = {
 }
 CRYPTO = {"Gold": ("XAUUSDT", "XAU"), "Silver": ("XAGUSDT", "XAG"),
           "Bitcoin": ("BTCUSDT", "BTC"), "Ethereum": ("ETHUSDT", "ETH")}
-COMMOD = {  # name: (CME product id, CFTC code)
-    "Gold (COMEX GC)": (437, "088691"),
-    "Silver (COMEX SI)": (458, "084691"),
-    "WTI Crude (NYMEX CL)": (425, "067651"),
+COMMOD = {  # name: (CME product id or None, CFTC code, COT report)
+    "Gold (COMEX GC)": (437, "088691", "disagg"),
+    "Silver (COMEX SI)": (458, "084691", "disagg"),
+    "WTI Crude (NYMEX CL)": (425, "067651", "disagg"),
+    "Bitcoin (CME BTC)": (None, "133741", "tff"),
+    "Ether (CME ETH)": (None, "146021", "tff"),
+}
+# Commodities: managed money (funds). Crypto: leveraged funds (hedge funds), from Traders in Financial Futures.
+COT_SRC = {
+    "disagg": ("72hh-3qpy", "m_money_positions_long_all", "m_money_positions_short_all"),
+    "tff": ("gpe5-46if", "lev_money_positions_long", "lev_money_positions_short"),
 }
 
 st.set_page_config(page_title="Positioning Dashboard", layout="wide")
@@ -152,13 +159,14 @@ def cme_oi(pid):
 
 
 @st.cache_data(ttl=3600)
-def cot(code):
-    rows = get("https://publicreporting.cftc.gov/resource/72hh-3qpy.json",
+def cot(code, report="disagg"):
+    ds, long_f, short_f = COT_SRC[report]
+    rows = get(f"https://publicreporting.cftc.gov/resource/{ds}.json",
                cftc_contract_market_code=code,
                **{"$order": "report_date_as_yyyy_mm_dd DESC", "$limit": 8})
     out = []
     for r in rows:
-        L, S = float(r["m_money_positions_long_all"]), float(r["m_money_positions_short_all"])
+        L, S = float(r[long_f]), float(r[short_f])
         out.append({"date": r["report_date_as_yyyy_mm_dd"][:10], "total_oi": int(float(r["open_interest_all"])),
                     "funds_long": L, "funds_short": S, "ls": L / S if S else None, "net": L - S})
     return pd.DataFrame(out)
@@ -258,33 +266,37 @@ def crypto_section():
 live_section()
 
 st.divider()
-st.subheader("Reference: COMEX/NYMEX official data")
-st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC funds positions).")
-for name, (pid, code) in COMMOD.items():
+st.subheader("Reference: CME official data (COMEX, NYMEX, CME crypto)")
+st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC positions). "
+           "Gold, silver, WTI: managed money (funds). Bitcoin, Ether: leveraged funds (hedge funds).")
+for name, (pid, code, report) in COMMOD.items():
     st.markdown(f"**{name}**")
     a, b, c, d = st.columns(4)
     o = None
     try:
-        o = cme_oi(pid)
+        o = cme_oi(pid) if pid else None
     except Exception:
         pass
     if o:
         a.metric("CME open interest", f"{int(o['oi']):,}" if str(o['oi']).isdigit() else o["oi"],
                  f"{o['chg']} day" if o["chg"] else None)
         a.caption(f"Trade date {o['date']}")
-    else:
-        a.metric("CME open interest", "n/a")
-        a.caption("CME blocked the request")
+    who = "Funds" if report == "disagg" else "Hedge funds"
     try:
-        df = cot(code)
+        df = cot(code, report)
         cur, prev = df.iloc[0], df.iloc[1]
-        b.metric("Funds long", f"{cur.funds_long:,.0f}", f"{cur.funds_long - prev.funds_long:+,.0f} wk")
-        c.metric("Funds short", f"{cur.funds_short:,.0f}", f"{cur.funds_short - prev.funds_short:+,.0f} wk")
-        d.metric("Funds L/S", f"{cur.ls:.2f}", f"{cur.ls - prev.ls:+.2f} wk")
+        if not o:  # CME daily OI unavailable: show CME open interest from the weekly COT report
+            a.metric("CME open interest (weekly)", f"{int(cur.total_oi):,}",
+                     f"{int(cur.total_oi - prev.total_oi):+,} wk")
+        b.metric(f"{who} long", f"{cur.funds_long:,.0f}", f"{cur.funds_long - prev.funds_long:+,.0f} wk")
+        c.metric(f"{who} short", f"{cur.funds_short:,.0f}", f"{cur.funds_short - prev.funds_short:+,.0f} wk")
+        d.metric(f"{who} L/S", f"{cur.ls:.2f}", f"{cur.ls - prev.ls:+.2f} wk")
         d.caption(f"COT as of {cur.date}")
         with st.expander("Last 8 COT reports"):
             st.dataframe(df, hide_index=True, width='stretch')
     except Exception as e:
+        if not o:
+            a.metric("CME open interest", "n/a")
         b.error(f"COT error: {e}")
 
 st.caption("Data: Binance / OKX public APIs, CME Group, CFTC. Not investment advice.")
