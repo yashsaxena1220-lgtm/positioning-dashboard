@@ -3,7 +3,7 @@ Positioning Dashboard: Gold, Silver, WTI, BTC, ETH
 Biggest exchange per asset:
   Gold, Silver -> COMEX | WTI -> NYMEX (CME Group): daily OI + CFTC COT funds positioning
   Live perps (all 5) -> Coinalyze API, biggest exchange per asset (needs free COINALYZE_API_KEY in secrets)
-  No key             -> BTC/ETH from Binance, OKX fallback
+  No key             -> Gold/Silver/BTC/ETH straight from Binance
 """
 from datetime import datetime, timedelta, timezone
 
@@ -24,11 +24,6 @@ COMMOD = {  # name: (CME product id or None, CFTC code, COT report)
     "Silver (COMEX SI)": (458, "084691", "disagg"),
     "WTI Crude (NYMEX CL)": (425, "067651", "disagg"),
 }
-# CME crypto: (standard code, contract size), (micro code, contract size), coin
-CME_CRYPTO = {
-    "Bitcoin (CME BTC + Micro)": (("133741", 5.0), ("133742", 0.1), "BTC"),
-    "Ether (CME ETH + Micro)": (("146021", 50.0), ("146022", 0.1), "ETH"),
-}
 # Commodities: managed money (funds). Crypto: leveraged funds (hedge funds), from Traders in Financial Futures.
 COT_SRC = {
     "disagg": ("72hh-3qpy", "m_money_positions_long_all", "m_money_positions_short_all"),
@@ -44,7 +39,7 @@ def get(url, **params):
     return r.json()
 
 
-# ---------- Crypto: Binance, fallback OKX ----------
+# ---------- Crypto fallback (no Coinalyze key): Binance only ----------
 def crypto_binance(symbol):
     b = "https://fapi.binance.com"
     price = float(get(b + "/fapi/v1/ticker/price", symbol=symbol)["price"])
@@ -65,29 +60,9 @@ def crypto_binance(symbol):
     }
 
 
-def crypto_okx(ccy):
-    o = "https://www.okx.com/api/v5"
-    price = float(get(o + "/market/ticker", instId=f"{ccy}-USDT-SWAP")["data"][0]["last"])
-    ls = get(o + "/rubik/stat/contracts/long-short-account-ratio", ccy=ccy, period="5m")["data"]
-    oi = get(o + "/rubik/stat/contracts/open-interest-volume", ccy=ccy, period="5m")["data"]
-    ls, oi = ls[:49][::-1], oi[:49][::-1]  # 4h of 5-min points, oldest first
-    n = min(len(ls), len(oi))
-    df = pd.DataFrame({
-        "time": pd.to_datetime([int(x[0]) for x in oi[-n:]], unit="ms", utc=True).tz_convert(IST),
-        "oi_usd": [float(x[1]) for x in oi[-n:]],
-        "ls": [float(x[1]) for x in ls[-n:]],
-    })
-    r = df["ls"].iloc[-1]
-    return {"source": "OKX (fallback)", "price": price,
-            "long": r / (1 + r) * 100, "short": 100 / (1 + r), "df": df}
-
-
 @st.cache_data(ttl=240)
 def crypto(symbol, ccy):
-    try:
-        return crypto_binance(symbol)
-    except Exception:
-        return crypto_okx(ccy)
+    return crypto_binance(symbol)  # Binance only
 
 
 # ---------- Coinalyze (optional, free API key): live perps for all 5 assets ----------
@@ -175,28 +150,6 @@ def cot(code, report="disagg"):
     return pd.DataFrame(out)
 
 
-@st.cache_data(ttl=300)
-def spot(ccy):
-    try:
-        return float(get("https://fapi.binance.com/fapi/v1/ticker/price", symbol=f"{ccy}USDT")["price"])
-    except Exception:
-        return float(get("https://www.okx.com/api/v5/market/ticker", instId=f"{ccy}-USDT-SWAP")["data"][0]["last"])
-
-
-@st.cache_data(ttl=3600)
-def cme_crypto_usd(std, micro, ccy):
-    """Weekly CME open interest and hedge-fund positions, standard + micro contracts, in USD at today's price."""
-    price = spot(ccy)
-    parts = []
-    for code, size in (std, micro):
-        df = cot(code, "tff").set_index("date")
-        parts.append(df[["total_oi", "funds_long", "funds_short"]] * size)
-    coins = parts[0].add(parts[1], fill_value=0).sort_index(ascending=False)
-    out = coins * price
-    out["ls"] = coins["funds_long"] / coins["funds_short"]
-    return out.reset_index(), price
-
-
 def usd(x):
     for u, d in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
         if x >= d:
@@ -251,15 +204,125 @@ def coinalyze_section(key):
                 b.line_chart(lf, height=150)
 
 
+# Summary: crypto from Binance only; commodities from several sources for a firmer read.
+SUMMARY = [  # asset, COT code (None for crypto), exchanges to use on Coinalyze
+    ("Gold", "088691", ["Binance", "Bybit", "OKX"]),
+    ("Silver", "084691", ["Binance", "Bybit", "OKX"]),
+    ("WTI Crude", "067651", ["Binance", "Bybit", "OKX"]),
+    ("Bitcoin", None, ["Binance"]),
+    ("Ethereum", None, ["Binance"]),
+]
+COT_VENUE = {"Gold": "COMEX", "Silver": "COMEX", "WTI Crude": "NYMEX"}
+
+
+@st.cache_data(ttl=86400)
+def ca_multi(key):
+    """For each summary asset, one USDT perp with long/short data per wanted exchange."""
+    exchanges = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
+    markets = ca_get("/future-markets", key)
+    out = {}
+    for asset, _, wanted in SUMMARY:
+        bases = PERPS[asset]
+        found = []
+        for exname in wanted:
+            cands = [m for m in markets
+                     if m.get("is_perpetual") and m.get("has_long_short_ratio_data")
+                     and m.get("base_asset", "").upper() in bases
+                     and m.get("quote_asset", "").upper() == "USDT"
+                     and exname.lower() in exchanges.get(m["exchange"], "").lower()]
+            if cands:
+                best = sorted(cands, key=lambda m: bases.index(m["base_asset"].upper()))[0]
+                found.append((best["symbol"], exname))
+        out[asset] = found
+    return out
+
+
+def lean(ls):
+    if ls is None:
+        return "n/a"
+    return "Long" if ls > 1.1 else "Short" if ls < 0.9 else "Neutral"
+
+
+def summary_rows(key):
+    multi = ca_multi(key) if key else {}
+    syms = tuple(sym for v in multi.values() for sym, _ in v)
+    ls = ca_live(key, syms)[1] if syms else {}
+    rows = []
+    for asset, code, _ in SUMMARY:
+        srcs = []
+        for sym, ex in multi.get(asset, []):
+            h = ls.get(sym) or []
+            if h:
+                srcs.append({"Source": f"{ex} perp (all traders)", "Long %": h[-1]["l"], "Short %": h[-1]["s"],
+                             "L/S": h[-1]["r"], "Updates": "Live"})
+        if code:
+            try:
+                c = cot(code).iloc[0]
+                tot = c.funds_long + c.funds_short
+                srcs.append({"Source": f"{COT_VENUE[asset]} funds (CFTC)", "Long %": c.funds_long / tot * 100,
+                             "Short %": c.funds_short / tot * 100, "L/S": c.ls, "Updates": f"Weekly, {c.date}"})
+            except Exception:
+                pass
+        if not srcs:
+            rows.append({"Asset": asset, "Source": "unavailable", "kind": "src"})
+            continue
+        for i, x in enumerate(srcs):
+            rows.append({"Asset": asset if i == 0 else "", **x, "Lean": lean(x["L/S"]), "kind": "src"})
+        if len(srcs) == 1:
+            continue  # crypto: single Binance source, no verdict row needed
+        leans = [lean(x["L/S"]) for x in srcs]
+        nl, ns, nn = leans.count("Long"), leans.count("Short"), leans.count("Neutral")
+        side = "Long" if nl > ns else "Short" if ns > nl else "Mixed"
+        verdict = f"{side} ({nl} long, {ns} short, {nn} neutral)"
+        rows.append({"Asset": "", "Source": "Verdict", "Long %": sum(x["Long %"] for x in srcs) / len(srcs),
+                     "Short %": sum(x["Short %"] for x in srcs) / len(srcs), "L/S": None,
+                     "Updates": "", "Lean": verdict, "kind": "verdict"})
+    return rows
+
+
+def summary_html(rows):
+    color = {"Long": "#16a34a", "Short": "#dc2626", "Neutral": "#ca8a04", "Mixed": "#ca8a04"}
+    head = "".join(f"<th>{h}</th>" for h in ["Asset", "Source", "Long %", "Short %", "L/S", "Lean", "Updates"])
+    body = []
+    for r in rows:
+        f = lambda k, fmt: (fmt.format(r[k]) if r.get(k) is not None else "")
+        ln = r.get("Lean", "")
+        c = color.get(ln.split(" ")[0], "inherit")
+        cls = ' class="verdict"' if r["kind"] == "verdict" else (' class="first"' if r["Asset"] else "")
+        body.append(f"<tr{cls}><td><b>{r['Asset']}</b></td><td>{r['Source']}</td>"
+                    f"<td>{f('Long %', '{:.1f}')}</td><td>{f('Short %', '{:.1f}')}</td>"
+                    f"<td>{f('L/S', '{:.2f}')}</td><td style='color:{c};font-weight:700'>{ln}</td>"
+                    f"<td>{r.get('Updates', '')}</td></tr>")
+    return ("<style>.sumtbl{width:100%;border-collapse:collapse;font-size:21px}"
+            ".sumtbl th{font-size:18px;text-align:left;padding:10px 12px;border-bottom:2px solid #888}"
+            ".sumtbl td{padding:8px 12px;border-bottom:1px solid rgba(128,128,128,.25)}"
+            ".sumtbl tr.first td{border-top:2px solid rgba(128,128,128,.6)}"
+            ".sumtbl tr.verdict td{font-weight:700;background:rgba(128,128,128,.12)}</style>"
+            f"<table class='sumtbl'><thead><tr>{head}</tr></thead><tbody>{''.join(body)}</tbody></table>")
+
+
+def summary_section(key):
+    st.subheader("Summary: long/short by asset")
+    try:
+        st.markdown(summary_html(summary_rows(key)), unsafe_allow_html=True)
+    except Exception as e:
+        st.warning(f"Summary unavailable: {e}")
+    st.caption("Crypto: Binance only. Gold, silver, WTI: Binance, Bybit and OKX perps (live, all traders) plus "
+               "COMEX/NYMEX funds (weekly). Lean: L/S above 1.1 = Long, below 0.9 = Short. "
+               "Verdict = what most sources say. Not investment advice.")
+    st.divider()
+
+
 @st.fragment(run_every=300)
 def live_section():
     key = ca_key()
+    summary_section(key)
     if key:
         try:
             coinalyze_section(key)
             return
         except Exception as e:
-            st.warning(f"Coinalyze failed ({e}). Showing Binance/OKX crypto instead.")
+            st.warning(f"Coinalyze failed ({e}). Showing Binance data instead.")
     crypto_section()
 
 
@@ -291,9 +354,8 @@ def crypto_section():
 live_section()
 
 st.divider()
-st.subheader("Reference: CME official data (COMEX, NYMEX, CME crypto)")
-st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC positions). "
-           "Gold, silver, WTI: managed money (funds). Bitcoin, Ether: leveraged funds (hedge funds).")
+st.subheader("Reference: COMEX/NYMEX official data")
+st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC positions).")
 for name, (pid, code, report) in COMMOD.items():
     st.markdown(f"**{name}**")
     a, b, c, d = st.columns(4)
@@ -324,19 +386,4 @@ for name, (pid, code, report) in COMMOD.items():
             a.metric("CME open interest", "n/a")
         b.error(f"COT error: {e}")
 
-for name, (std, micro, ccy) in CME_CRYPTO.items():
-    st.markdown(f"**{name}**")
-    a, b, c, d = st.columns(4)
-    try:
-        df, price = cme_crypto_usd(std, micro, ccy)
-        cur, prev = df.iloc[0], df.iloc[1]
-        a.metric("CME open interest", usd(cur.total_oi), f"{'+' if cur.total_oi >= prev.total_oi else '-'}{usd(abs(cur.total_oi - prev.total_oi))} wk")
-        b.metric("Hedge funds long", usd(cur.funds_long), f"{(cur.funds_long / prev.funds_long - 1) * 100:+.1f}% wk")
-        c.metric("Hedge funds short", usd(cur.funds_short), f"{(cur.funds_short / prev.funds_short - 1) * 100:+.1f}% wk")
-        d.metric("Hedge funds L/S", f"{cur.ls:.2f}", f"{cur.ls - prev.ls:+.2f} wk")
-        d.caption(f"COT as of {cur.date} · {ccy} at ${price:,.0f}")
-    except Exception as e:
-        b.error(f"COT error: {e}")
-
-st.caption("CME crypto values: standard + micro contracts, converted to USD at today's price. "
-           "Data: Binance / OKX public APIs, Coinalyze, CME Group, CFTC. Not investment advice.")
+st.caption("Crypto data: Binance only (via Coinalyze). Commodities reference: CME Group, CFTC. Not investment advice.")
