@@ -22,6 +22,7 @@ CRYPTO = {"Gold": ("XAUUSDT", "XAU"), "Silver": ("XAGUSDT", "XAG"),
 COMMOD = {  # name: (CME product id or None, CFTC code, COT report)
     "Gold (COMEX GC)": (437, "088691", "disagg"),
     "Silver (COMEX SI)": (458, "084691", "disagg"),
+    "WTI Crude (NYMEX CL)": (425, "067651", "disagg"),
 }
 # Commodities: managed money (funds). Crypto: leveraged funds (hedge funds), from Traders in Financial Futures.
 COT_SRC = {
@@ -382,7 +383,7 @@ def crypto_section():
 live_section()
 
 st.divider()
-st.subheader("Reference: COMEX official data (gold, silver)")
+st.subheader("Reference: COMEX/NYMEX official data (gold, silver, WTI)")
 st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC positions).")
 for name, (pid, code, report) in COMMOD.items():
     st.markdown(f"**{name}**")
