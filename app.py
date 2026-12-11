@@ -90,21 +90,35 @@ def ca_get(path, key, **params):
     return r.json()
 
 
-@st.cache_data(ttl=86400)
-def ca_symbols(key):
+def is_base(m, bases):
+    """Match a market to an asset by base asset, or by contract name (e.g. BZUSDT for Brent)."""
+    b = (m.get("base_asset") or "").upper()
+    sym = (m.get("symbol") or "").upper()
+    return b in bases or any(sym.startswith(x + "USDT") or sym.startswith(x + "-USDT") or sym.startswith(x + "_USDT")
+                             for x in bases)
+
+
+def base_rank(m, bases):
+    b = (m.get("base_asset") or "").upper()
+    return bases.index(b) if b in bases else len(bases)
+
+
+@st.cache_data(ttl=3600)
+def ca_symbols(key, assets=tuple((k, tuple(v)) for k, v in PERPS.items())):
     """Pick one perp per asset: USDT-margined, on the biggest exchange that lists it."""
     exchanges = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
     markets = ca_get("/future-markets", key)
     picks = {}
-    for name, bases in PERPS.items():
+    for name, bases in assets:
+        bases = list(bases)
         cands = [m for m in markets
-                 if m.get("is_perpetual") and m.get("base_asset", "").upper() in bases
-                 and m.get("quote_asset", "").upper() in ("USDT", "USD")]
+                 if m.get("is_perpetual") and is_base(m, bases)
+                 and (m.get("quote_asset") or "").upper() in ("USDT", "USD")]
         def rank(m):
             ex = exchanges.get(m["exchange"], "")
             pos = next((i for i, p in enumerate(EXCHANGE_PREF) if p.lower() in ex.lower()), 99)
-            return (pos, 0 if m.get("quote_asset", "").upper() == "USDT" else 1,
-                    bases.index(m["base_asset"].upper()),
+            return (pos, 0 if (m.get("quote_asset") or "").upper() == "USDT" else 1,
+                    base_rank(m, bases),
                     0 if m.get("has_long_short_ratio_data") else 1)
         if cands:
             best = sorted(cands, key=rank)[0]
@@ -214,23 +228,23 @@ SUMMARY = [  # asset, COT code (None for crypto), exchanges to use on Coinalyze
 COT_VENUE = {"Gold": "COMEX", "Silver": "COMEX"}
 
 
-@st.cache_data(ttl=86400)
-def ca_multi(key):
+@st.cache_data(ttl=3600)
+def ca_multi(key, spec=tuple((a, tuple(w)) for a, _, w in SUMMARY)):
     """For each summary asset, one USDT perp with long/short data per wanted exchange."""
     exchanges = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
     markets = ca_get("/future-markets", key)
     out = {}
-    for asset, _, wanted in SUMMARY:
+    for asset, wanted in spec:
         bases = PERPS[asset]
         found = []
         for exname in wanted:
             cands = [m for m in markets
                      if m.get("is_perpetual") and m.get("has_long_short_ratio_data")
-                     and m.get("base_asset", "").upper() in bases
-                     and m.get("quote_asset", "").upper() == "USDT"
+                     and is_base(m, bases)
+                     and (m.get("quote_asset") or "").upper() == "USDT"
                      and exname.lower() in exchanges.get(m["exchange"], "").lower()]
             if cands:
-                best = sorted(cands, key=lambda m: bases.index(m["base_asset"].upper()))[0]
+                best = sorted(cands, key=lambda m: base_rank(m, bases))[0]
                 found.append((best["symbol"], exname))
         out[asset] = found
     return out
