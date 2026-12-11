@@ -1,7 +1,7 @@
 """
-Positioning Dashboard: Gold, Silver, WTI, BTC, ETH
+Positioning Dashboard: Gold, Silver, Brent, BTC, ETH
 Biggest exchange per asset:
-  Gold, Silver -> COMEX | WTI -> NYMEX (CME Group): daily OI + CFTC COT funds positioning
+  Gold, Silver -> COMEX (CME Group): daily OI + CFTC COT funds positioning; Brent from Coinalyze perps
   Live perps (all 5) -> Coinalyze API, biggest exchange per asset (needs free COINALYZE_API_KEY in secrets)
   No key             -> Gold/Silver/BTC/ETH straight from Binance
 """
@@ -22,7 +22,6 @@ CRYPTO = {"Gold": ("XAUUSDT", "XAU"), "Silver": ("XAGUSDT", "XAG"),
 COMMOD = {  # name: (CME product id or None, CFTC code, COT report)
     "Gold (COMEX GC)": (437, "088691", "disagg"),
     "Silver (COMEX SI)": (458, "084691", "disagg"),
-    "WTI Crude (NYMEX CL)": (425, "067651", "disagg"),
 }
 # Commodities: managed money (funds). Crypto: leveraged funds (hedge funds), from Traders in Financial Futures.
 COT_SRC = {
@@ -71,7 +70,7 @@ CA = "https://api.coinalyze.net/v1"
 PERPS = {
     "Gold": ["XAU", "PAXG", "XAUT"],
     "Silver": ["XAG"],
-    "WTI Crude": ["CL", "WTI", "USOIL", "OIL"],
+    "Brent Crude": ["BZ", "BRENTOIL", "BRENT", "UKOIL"],
     "Bitcoin": ["BTC"],
     "Ethereum": ["ETH"],
 }
@@ -159,7 +158,7 @@ def usd(x):
 
 # ---------- UI ----------
 st.title("Positioning Dashboard")
-st.caption("Live perps refresh every 5 min. COMEX/NYMEX open interest is daily, CFTC funds data weekly.")
+st.caption("Live perps refresh every 5 min. COMEX open interest is daily, CFTC funds data weekly.")
 
 
 def coinalyze_section(key):
@@ -208,11 +207,11 @@ def coinalyze_section(key):
 SUMMARY = [  # asset, COT code (None for crypto), exchanges to use on Coinalyze
     ("Gold", "088691", ["Binance", "Bybit", "OKX"]),
     ("Silver", "084691", ["Binance", "Bybit", "OKX"]),
-    ("WTI Crude", "067651", ["Binance", "Bybit", "OKX"]),
+    ("Brent Crude", None, ["Binance", "Bybit", "OKX"]),
     ("Bitcoin", None, ["Binance"]),
     ("Ethereum", None, ["Binance"]),
 ]
-COT_VENUE = {"Gold": "COMEX", "Silver": "COMEX", "WTI Crude": "NYMEX"}
+COT_VENUE = {"Gold": "COMEX", "Silver": "COMEX"}
 
 
 @st.cache_data(ttl=86400)
@@ -274,7 +273,7 @@ def summary_rows(key):
         for i, x in enumerate(srcs):
             rows.append({"Asset": asset if i == 0 else "", **x, "Lean": lean(x["L/S"]), "kind": "src"})
         if len(srcs) == 1:
-            continue  # crypto: single Binance source, no verdict row needed
+            continue  # single source: no verdict row needed
         leans = [lean(x["L/S"]) for x in srcs]
         nl, ns, nn = leans.count("Long"), leans.count("Short"), leans.count("Neutral")
         side = "Long" if nl > ns else "Short" if ns > nl else "Mixed"
@@ -321,8 +320,8 @@ def summary_section(key):
         st.markdown(summary_html(summary_rows(key)), unsafe_allow_html=True)
     except Exception as e:
         st.warning(f"Summary unavailable: {e}")
-    st.caption("Crypto: Binance only. Gold, silver, WTI: Binance, Bybit and OKX perps (live, all traders) plus "
-               "COMEX/NYMEX funds (weekly). Lean: L/S above 1.1 = Long, below 0.9 = Short. "
+    st.caption("Crypto: Binance only. Gold, silver, Brent: Binance, Bybit and OKX perps where listed (live, all traders); "
+               "gold and silver also show COMEX funds (weekly). Lean: L/S above 1.1 = Long, below 0.9 = Short. "
                "Verdict = what most sources say. Open interest = live, from Coinalyze; "
                "OI last 4h = whether open positions grew or shrank over the last 4 hours. Not investment advice.")
     st.divider()
@@ -369,7 +368,7 @@ def crypto_section():
 live_section()
 
 st.divider()
-st.subheader("Reference: COMEX/NYMEX official data")
+st.subheader("Reference: COMEX official data (gold, silver)")
 st.caption("Long/short for the last 4h is in the live section above. Below is the official exchange data, which only exists daily (CME OI) and weekly (CFTC positions).")
 for name, (pid, code, report) in COMMOD.items():
     st.markdown(f"**{name}**")
