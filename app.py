@@ -127,6 +127,7 @@ def metrics(oi, ls, fr):
     m = {}
     if ls:
         m["ls"] = ls[-1]["r"]
+        m["long"], m["short"] = ls[-1]["l"], ls[-1]["s"]
         for k, h in WINDOWS:
             m[f"ls_{k}"] = m["ls"] - value_at(ls, "r", now - h * 3600)
     if oi:
@@ -181,10 +182,10 @@ NA = "<span class=na>n/a</span>"
 
 def live_table(rows):
     head1 = ("<tr><th rowspan=2>Asset</th><th rowspan=2>Exchange</th>"
-             "<th class=grp colspan=5>Long / short (accounts)</th>"
+             "<th class=grp colspan=6>Long / short (accounts)</th>"
              "<th class=grp colspan=4>Open interest</th>"
              "<th class=grp colspan=4>Funding rate (%)</th></tr>")
-    head2 = ("<tr><th>L/S</th><th>Lean</th><th>4h chg</th><th>24h chg</th><th>7d chg</th>"
+    head2 = ("<tr><th>L/S</th><th>Long % / Short %</th><th>Lean</th><th>4h chg</th><th>24h chg</th><th>7d chg</th>"
              "<th>Now</th><th>4h</th><th>24h</th><th>7d</th>"
              "<th>Now</th><th>4h avg</th><th>24h avg</th><th>7d avg</th></tr>")
     body = []
@@ -192,9 +193,11 @@ def live_table(rows):
         cls = " class=first" if first else ""
         if m is None:
             body.append(f"<tr{cls}><td><b>{asset if first else ''}</b></td><td>{ex}</td>"
-                        f"<td colspan=13 class=na>not listed on Coinalyze</td></tr>")
+                        f"<td colspan=14 class=na>not listed on Coinalyze</td></tr>")
             continue
-        cells = [f"{m['ls']:.2f}" if "ls" in m else NA, lean(m.get("ls"))]
+        pct = (f"<span style='color:{GREEN};font-weight:700'>{m['long']:.1f}%</span> / "
+               f"<span style='color:{RED};font-weight:700'>{m['short']:.1f}%</span>") if "long" in m else NA
+        cells = [f"{m['ls']:.2f}" if "ls" in m else NA, pct, lean(m.get("ls"))]
         cells += [colored(m.get(f"ls_{k}"), "{:+.2f}") for k, _ in WINDOWS]
         cells += [usd(m["oi"]) if "oi" in m else NA]
         cells += [colored(m.get(f"oi_{k}"), "{:+.2f}", "%") for k, _ in WINDOWS]
@@ -206,7 +209,7 @@ def live_table(rows):
 
 
 def cot_table():
-    head = ("<tr><th>Asset</th><th>Exchange</th><th>Funds L/S</th><th>Lean</th><th>Long %</th>"
+    head = ("<tr><th>Asset</th><th>Exchange</th><th>Funds L/S</th><th>Lean</th><th>Long % / Short %</th>"
             "<th>L/S vs last report</th><th>L/S vs ~1 month</th><th>Open interest (contracts)</th>"
             "<th>OI vs last report</th><th>OI vs ~1 month</th><th>4h / 24h</th><th>Funding</th><th>Report date</th></tr>")
     body = []
@@ -215,7 +218,8 @@ def cot_table():
             r = cot(code)
             cur, prev, month = r[0], r[1], r[min(4, len(r) - 1)]
             cells = [f"{cur['ls']:.2f}", lean(cur["ls"]),
-                     f"{cur['long'] / (cur['long'] + cur['short']) * 100:.1f}",
+                     f"<span style='color:{GREEN};font-weight:700'>{cur['long'] / (cur['long'] + cur['short']) * 100:.1f}%</span> / "
+                     f"<span style='color:{RED};font-weight:700'>{cur['short'] / (cur['long'] + cur['short']) * 100:.1f}%</span>",
                      colored(cur["ls"] - prev["ls"], "{:+.2f}"), colored(cur["ls"] - month["ls"], "{:+.2f}"),
                      f"{cur['oi']:,.0f}",
                      colored((cur["oi"] / prev["oi"] - 1) * 100, "{:+.2f}", "%"),
