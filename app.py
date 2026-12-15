@@ -1,7 +1,7 @@
 """
 Positioning Dashboard: Gold, Silver, WTI, Brent, BTC, ETH
 
-1. Crypto (BTC, ETH): Binance, Bybit, OKX perps via Coinalyze.
+1. Crypto (BTC, ETH): Binance, Bybit perps via Coinalyze.
    Long/short, open interest, funding rate: now + 4h / 24h / 7d.
 2. CME official (COMEX gold, silver; NYMEX WTI): CFTC Commitments of Traders.
    CME publishes no live long/short and no funding rate; positions are weekly.
@@ -29,7 +29,7 @@ BASES = {
     "WTI Crude": ["CL", "WTI", "USOIL"],
     "Brent Crude": ["BZ", "BRENTOIL", "BRENT", "UKOIL"],
 }
-CRYPTO_EX = ["Binance", "Bybit", "OKX"]
+CRYPTO_EX = ["Binance", "Bybit"]
 PROXY = ["Gold", "Silver", "WTI Crude", "Brent Crude"]  # Binance perps
 COT = {  # asset: (CFTC code, venue)
     "Gold": ("088691", "COMEX"),
@@ -262,7 +262,7 @@ def live():
             last = asset
         return rows
 
-    st.subheader("1. Bitcoin & Ethereum: Binance, Bybit, OKX")
+    st.subheader("1. Bitcoin & Ethereum: Binance, Bybit")
     st.markdown(live_table(rows_for([(a, e) for a in ("Bitcoin", "Ethereum") for e in CRYPTO_EX])),
                 unsafe_allow_html=True)
     st.caption("L/S = accounts long ÷ accounts short (all traders). Lean: above 1.1 Long, below 0.9 Short. "
