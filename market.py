@@ -570,15 +570,23 @@ def render(mkt, key):
         except Exception as e:
             st.warning(f"Long/short unavailable: {e}")
 
-    live_price(mkt)
-    if key:
-        st.fragment(live, run_every=300)()
-    else:
-        st.error("Add COINALYZE_API_KEY in Streamlit secrets to load exchange data.")
-    section_hl(mkt, key)
+    # Emptying every slot first clears the previous market at once, so its figures never sit under the new name.
+    top, oi, hl, options, ratio, futures = [st.empty() for _ in range(6)]
+    with top.container():
+        live_price(mkt)
+    with oi.container():
+        if key:
+            st.fragment(live, run_every=300)()
+        else:
+            st.error("Add COINALYZE_API_KEY in Streamlit secrets to load exchange data.")
+    with hl.container():
+        section_hl(mkt, key)
     if mkt.mcx_options:
-        mcx.section()
+        with options.container():
+            mcx.section()
     if key:
-        st.fragment(ls, run_every=300)()
-    section_cme(mkt)
-    st.caption("Not investment advice.")
+        with ratio.container():
+            st.fragment(ls, run_every=300)()
+    with futures.container():
+        section_cme(mkt)
+        st.caption("Not investment advice.")
