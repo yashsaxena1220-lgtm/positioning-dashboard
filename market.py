@@ -78,6 +78,10 @@ BTC = Market("btc", "Bitcoin", "BTC price", "BTC", ("Binance", "Bybit", "Hyperli
              "https://app.hyperliquid.xyz/trade/BTC", "133741", "CME Bitcoin",
              "https://www.cmegroup.com/markets/cryptocurrencies/bitcoin/bitcoin.volume.html", 0, 0, "", liquidations=True,
              only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL)
+ETH = Market("eth", "Ethereum", "ETH price", "ETH", ("Binance", "Bybit", "Hyperliquid"), "ETH", "ETH",
+             "https://app.hyperliquid.xyz/trade/ETH", "146021", "CME Ether",
+             "https://www.cmegroup.com/markets/cryptocurrencies/ether/ether.volume.html", 1, 0, "", liquidations=True,
+             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL)
 
 
 # ---------------- data ----------------
@@ -311,7 +315,7 @@ def oi_price_chart(mkt, df):
                          bordercolor=line, borderpad=3, font=dict(color=ink, size=13))
     axis = dict(showgrid=False, zeroline=False, tickfont=dict(color=faint, size=13), fixedrange=True)
     f.update_layout(
-        height=620, margin=dict(l=62, r=80, t=36, b=56), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        height=620, margin=dict(l=80, r=80, t=36, b=56), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         hovermode="x unified", hoverlabel=dict(bgcolor="#262626" if d else "#ffffff", font=dict(color=ink, size=14)),
         legend=dict(orientation="h", x=0, y=1.08, font=dict(color=ink, size=14)), bargap=.15, uirevision="keep",
         xaxis=dict(tickfont=dict(color=faint, size=13), showgrid=False, anchor="y3", hoverformat="%d %b %Y, %H:%M",
