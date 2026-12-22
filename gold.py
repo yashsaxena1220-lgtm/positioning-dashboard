@@ -328,37 +328,49 @@ def show(chart):
 
 
 # ---------------- sections ----------------
+def load_oi(key, cg_key, px_key, ex, period):
+    """(open interest in ounces, gold price, note), both indexed by bar time."""
+    px = gold_price(period)
+    if cg_key and ex in ("All", "Hyperliquid"):
+        try:
+            return coinglass_oi(cg_key, ex, period), px, "Open interest from the CoinGlass API."
+        except Exception:
+            pass  # not covered by the plan: use the free sources
+    if ex == "Hyperliquid":
+        if px_key:
+            return pinax_oi(px_key, period), px, "Hyperliquid history from Pinax, one point per hour at the finest."
+        h = hl_history(period)
+        return h["oi"], h["px"], "Recorded by this dashboard about every 15 minutes since 22 Dec 2026."
+    return coinalyze_oi(key, ex, period, px), px, (
+        "Binance, OKX, Bybit, Deribit, HTX and Kraken added together, via Coinalyze. "
+        "Starts where all the big three have data." if ex == "All" else f"{ex}, via Coinalyze.")
+
+
+def oi_change(oi, px, unit, hours):
+    """(now, then) for a true look-back of that many hours; then is None if there is no reading near it."""
+    y = oi * px.reindex(oi.index, method="nearest") if unit == "USD" else oi
+    want = y.index[-1] - hours * 3600
+    past = y[(y.index <= want) & (y.index >= want - 3600)]
+    return y.iloc[-1], past.iloc[-1] if len(past) else None
+
+
 def section_oi(key, cg_key, px_key):
     st.header("Gold open interest and price")
     a, b, c = st.columns([5, 3, 2])
     ex = a.segmented_control("Exchange", ["All", "Hyperliquid"] + MAIN, default="All", key="oi_ex") or "All"
     period = b.segmented_control("Period", list(PERIODS), default="15m", key="oi_period") or "15m"
     unit = c.segmented_control("Unit", ["Ounces", "USD"], default="Ounces", key="oi_unit") or "Ounces"
-    px, oi, note = gold_price(period), pd.Series(dtype=float), ""
-    if cg_key and ex in ("All", "Hyperliquid"):
-        try:
-            oi, note = coinglass_oi(cg_key, ex, period), "Open interest from the CoinGlass API."
-        except Exception as e:
-            st.warning(f"CoinGlass API: {e}. Using the free sources instead.")
-    if oi.empty and ex == "Hyperliquid":
-        if px_key:
-            oi, note = pinax_oi(px_key, period), "Hyperliquid history from Pinax, one point per hour at the finest."
-        else:
-            try:
-                h = hl_history(period)
-            except Exception as e:
-                st.warning(f"Saved Hyperliquid readings not reachable right now: {e}")
-                return
-            if len(h) < 3:
-                st.info("Hyperliquid publishes no open interest history, so this dashboard records its own every "
-                        "15 minutes, from 22 Dec 2026. Not enough readings for this period yet: try a shorter one.")
-                return
-            oi, px = h["oi"], h["px"]
-            note = "Recorded by this dashboard about every 15 minutes since 22 Dec 2026."
-    elif oi.empty:
-        oi = coinalyze_oi(key, ex, period, px)
-        note = ("Binance, OKX, Bybit, Deribit, HTX and Kraken added together, via Coinalyze. "
-                "Starts where all the big three have data." if ex == "All" else f"{ex}, via Coinalyze.")
+    try:
+        oi, px, note = load_oi(key, cg_key, px_key, ex, period)
+        # look-backs always use 15-minute bars, whatever the chart shows
+        oi15, px15, _ = (oi, px, note) if period == "15m" else load_oi(key, cg_key, px_key, ex, "15m")
+    except Exception as e:
+        st.warning(f"Open interest not reachable right now: {e}")
+        return
+    if ex == "Hyperliquid" and len(oi) < 3:
+        st.info("Hyperliquid publishes no open interest history, so this dashboard records its own every "
+                "15 minutes, from 22 Dec 2026. Not enough readings for this period yet: try a shorter one.")
+        return
     if oi.empty or px.empty:
         st.info("No data returned for this choice.")
         return
@@ -369,14 +381,18 @@ def section_oi(key, cg_key, px_key):
         df["OI"] *= df["Price"]
     df["Change"] = df["OI"].diff()
     first, last = df.iloc[0], df.iloc[-1]
-    day = df[df["t"] <= last["t"] - DAY]
-    span = "since daily open" if period == "1d" else "24h"
-    m = st.columns(4)
-    m[0].metric("Open interest", f"{'$' if unit == 'USD' else ''}{short(last['OI'])}{'' if unit == 'USD' else ' oz'}",
-                f"{pct(last['OI'], day['OI'].iloc[-1])} {span}" if len(day) else None)
-    m[1].metric("Gold price", f"${last['Price']:,.1f}", f"{pct(last['Price'], day['Price'].iloc[-1])} {span}" if len(day) else None)
-    m[2].metric("OI over the chart", pct(last["OI"], first["OI"]))
-    m[3].metric("Price over the chart", pct(last["Price"], first["Price"]))
+    pre, post = ("$", "") if unit == "USD" else ("", " oz")
+    with st.container(horizontal=True, gap="large"):
+        st.metric("Open interest", f"{pre}{short(last['OI'])}{post}", width="content")
+        for hours in (4, 24):
+            now, then = oi_change(oi15, px15, unit, hours) if len(oi15) else (None, None)
+            gap = None if then is None else now - then
+            st.metric(f"OI change, {hours}h", "n/a" if gap is None else pct(now, then), None if gap is None else
+                      f"{'-' if gap < 0 else '+'}{pre}{short(abs(gap))}{post}", width="content")
+        now, then = oi_change(px15, px15, "price", 24) if len(px15) else (last["Price"], None)
+        st.metric("Gold price", f"${last['Price']:,.1f}", None if then is None else f"{pct(now, then)} 24h", width="content")
+        st.metric("OI over the chart", pct(last["OI"], first["OI"]), width="content")
+        st.metric("Price over the chart", pct(last["Price"], first["Price"]), width="content")
     st.plotly_chart(oi_price_chart(df, unit), width="stretch", theme=None, key=f"oi_{ex}_{period}_{unit}",
                     config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"]})
     st.caption(note + " Green area = open interest, right axis. Line = Hyperliquid gold price, left axis. Bars = change in "
