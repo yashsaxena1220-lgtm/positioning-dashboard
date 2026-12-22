@@ -63,18 +63,20 @@ def expiry(token, today):
 
 @st.cache_data(ttl=55, show_spinner=False)
 def totals(token, day):
-    """Sum of every strike. Asks for more strikes than exist, so none are left out."""
-    error = None
-    for count in (500, 300, 200, 100):
+    """Sum of every strike. Kotak returns nothing if asked for too many, so this steps down until it answers."""
+    seen = []
+    for count in (500, 400, 300, 200, 150, 100, 80, 60, 40):
         try:
-            d = get("option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, expiry=day,
-                    instrument_type="option", count=count).get("data") or {}
+            body = get("option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, expiry=day,
+                       instrument_type="option", count=count)
         except KotakError as e:
-            error = e
+            seen.append(f"{count}: {str(e)[-12:]}")
             continue
+        d = body.get("data") or body
         calls, puts, info = d.get("call") or [], d.get("put") or [], d.get("common_data") or {}
         if not calls and not puts:
-            raise KotakError("option chain came back empty")
+            seen.append(f"{count}: empty, {'/'.join(sorted(map(str, d)))[:60]}")
+            continue
 
         def add(rows, field):
             return sum(float((r.get("openInterest") or {}).get(field) or 0) for r in rows)
@@ -83,7 +85,7 @@ def totals(token, day):
                 "put_chg": add(puts, "change"), "calls": len(calls), "puts": len(puts), "asked": count,
                 "symbol": info.get("unlSymbol"), "lot": info.get("mktLot"), "multiplier": info.get("multiplier"),
                 "t": time.time()}
-    raise error
+    raise KotakError(f"option chain for {day}: " + "; ".join(seen))
 
 
 def unlocked():
