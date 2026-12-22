@@ -334,7 +334,8 @@ def load_oi(mkt, key, ex, period):
 
 def look_back(y, hours):
     """(now, then) for a true look-back of that many hours; then is None if there is no reading near it."""
-    want = y.index[-1] - hours * 3600
+    bar = PERIODS["15m"][0]  # a bar carries its start time but its closing value, so step one bar further back
+    want = min(time.time(), y.index[-1] + bar) - hours * 3600 - bar
     past = y[(y.index <= want) & (y.index >= want - 3600)]
     return y.iloc[-1], past.iloc[-1] if len(past) else None
 
