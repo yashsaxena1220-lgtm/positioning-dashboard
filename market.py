@@ -329,7 +329,7 @@ def load_oi(mkt, key, ex, period):
     px = price(mkt.coin, period)
     names = sorted({m[0] for m in markets(key, mkt.base, mkt.only).values()}, key=lambda n: (n not in mkt.exchanges, n))
     names = [n.replace("Huobi", "HTX") for n in names]
-    extra = ", perpetual and quarterly futures" if mkt.coin_unit else ""
+    extra = " (perpetual futures, plus the quarterly ones Coinalyze shares)" if mkt.coin_unit else ""
     return coinalyze_oi(mkt, key, ex, period, px), px, (
         f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze{extra}. "
         f"Starts where {', '.join(mkt.exchanges)} all have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze{extra}.")
