@@ -97,13 +97,13 @@ def ca_get(path, key, **params):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def markets(key, base, only=()):
-    """{symbol: (exchange, has long/short data, quote, OI is in units of the asset)} for every perpetual on it."""
+def markets(key, base, only=(), dated=False):
+    """{symbol: (exchange, has long/short data, quote, OI is in units of the asset)} for every perpetual (or dated future) on it."""
     names = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
     return {m["symbol"]: (names.get(m["exchange"], m["exchange"]), bool(m.get("has_long_short_ratio_data")),
                           (m.get("quote_asset") or "").upper(), m.get("oi_lq_vol_denominated_in") == "BASE_ASSET")
             for m in ca_get("/future-markets", key)
-            if m.get("is_perpetual") and (m.get("base_asset") or "").upper() == base
+            if bool(m.get("is_perpetual")) != dated and (m.get("base_asset") or "").upper() == base
             and names.get(m["exchange"]) in (only or WITH_DATA)}
 
 
@@ -115,6 +115,12 @@ def ca_history(key, path, symbols, interval, span, in_usd=False):
     return {x["symbol"]: x["history"] for x in data}
 
 
+@st.cache_data(ttl=1800, show_spinner=False)
+def dated_history(*args):
+    """Quarterly futures: about 1% of the total and slow moving, so read less often to stay inside the request limit."""
+    return ca_history(*args)
+
+
 def to_time(values, unit):
     return pd.to_datetime(pd.Series(values, dtype="float64"), unit=unit, utc=True).dt.tz_convert(IST)
 
@@ -122,13 +128,16 @@ def to_time(values, unit):
 def coinalyze_oi(mkt, key, exchange, period, px):
     """Open interest in units of the asset (ounces, barrels), indexed by bar time."""
     bar, name, bars = PERIODS[period]
-    mk = {s: m for s, m in markets(key, mkt.base, mkt.only).items() if exchange == "All" or m[0] == exchange}
+    perps = markets(key, mkt.base, mkt.only)
+    dated = markets(key, mkt.base, mkt.only, True) if mkt.coin_unit else {}
+    mk = {s: m for s, m in {**perps, **dated}.items() if exchange == "All" or m[0] == exchange}
     cols = {}
-    for in_units in (True, False):
-        syms = tuple(sorted(s for s, m in mk.items() if m[3] == in_units))
+    for in_units, some, read in ((True, perps, ca_history), (False, perps, ca_history),
+                                 (True, dated, dated_history), (False, dated, dated_history)):
+        syms = tuple(sorted(s for s, m in mk.items() if s in some and m[3] == in_units))
         if not syms:
             continue
-        for sym, h in ca_history(key, "/open-interest-history", syms, name, bar * bars, not in_units).items():
+        for sym, h in read(key, "/open-interest-history", syms, name, bar * bars, not in_units).items():
             if h:
                 x = pd.Series([p["c"] for p in h], index=[int(p["t"]) for p in h], dtype=float)
                 cols.setdefault(mk[sym][0], []).append(x if in_units else x / px.reindex(x.index, method="nearest"))
@@ -320,9 +329,10 @@ def load_oi(mkt, key, ex, period):
     px = price(mkt.coin, period)
     names = sorted({m[0] for m in markets(key, mkt.base, mkt.only).values()}, key=lambda n: (n not in mkt.exchanges, n))
     names = [n.replace("Huobi", "HTX") for n in names]
+    extra = ", perpetual and quarterly futures" if mkt.coin_unit else ""
     return coinalyze_oi(mkt, key, ex, period, px), px, (
-        f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze. "
-        f"Starts where {', '.join(mkt.exchanges)} all have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze.")
+        f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze{extra}. "
+        f"Starts where {', '.join(mkt.exchanges)} all have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze{extra}.")
 
 
 def look_back(y, hours):
