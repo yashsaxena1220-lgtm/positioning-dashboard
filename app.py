@@ -241,7 +241,7 @@ def cot_table():
 st.title("Positioning Dashboard")
 view = st.segmented_control("Market", ["Gold", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
 if view == "Gold":
-    gold.render(ca_key(), ca_key("COINGLASS_API_KEY"))
+    gold.render(ca_key(), ca_key("COINGLASS_API_KEY"), ca_key("PINAX_API_KEY"))
     st.stop()
 
 

@@ -1,9 +1,11 @@
 """Gold (XAU) view: full open interest chart, live Hyperliquid OI, long/short, CME positioning."""
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 
 import altair as alt
 import pandas as pd
+import plotly.graph_objects as go
 import requests
 import streamlit as st
 
@@ -13,13 +15,17 @@ CG = "https://open-api-v4.coinglass.com/api/futures"
 HL = "https://api.hyperliquid.xyz/info"
 CFTC = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
 HL_COIN = "xyz:GOLD"
+PINAX = "https://api.pinax.network/v1/hyperliquid/markets/oi"
+# chart period: (seconds per bar, Coinalyze name, bars shown)
+PERIODS = {"5m": (300, "5min", 1000), "15m": (900, "15min", 1000), "1h": (3600, "1hour", 1000),
+           "4h": (14400, "4hour", 1000), "1d": (86400, "daily", 1000)}
 MAIN = ["Binance", "OKX", "Bybit"]
 SERIES = MAIN + ["Other"]
 WITH_DATA = set(MAIN) | {"Deribit", "Huobi", "Kraken"}  # Coinalyze lists more, but has no gold OI for them
 DAY = 86400
-# range: (seconds, Coinalyze interval, CoinGlass interval, Hyperliquid candle interval)
-RANGES = {"24H": (DAY, "15min", "4h", "15m"), "7D": (7 * DAY, "1hour", "4h", "1h"),
-          "30D": (30 * DAY, "4hour", "4h", "4h"), "All": (3 * 365 * DAY, "daily", "1d", "1d")}
+# long/short range: (seconds, Coinalyze interval, CoinGlass interval)
+RANGES = {"24H": (DAY, "15min", "4h"), "7D": (7 * DAY, "1hour", "4h"),
+          "30D": (30 * DAY, "4hour", "4h"), "All": (3 * 365 * DAY, "daily", "1d")}
 GROUPS = {  # CFTC trader group: (long field, short field)
     "Funds (managed money)": ("m_money_positions_long_all", "m_money_positions_short_all"),
     "Banks / swap dealers": ("swap_positions_long_all", "swap__positions_short_all"),
@@ -42,19 +48,19 @@ def ca_get(path, key, **params):
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def markets(key):
-    """{symbol: (exchange, has long/short data, quote)} for every XAU perpetual."""
+    """{symbol: (exchange, has long/short data, quote, OI is in ounces)} for every XAU perpetual."""
     names = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
     return {m["symbol"]: (names.get(m["exchange"], m["exchange"]), bool(m.get("has_long_short_ratio_data")),
-                          (m.get("quote_asset") or "").upper())
+                          (m.get("quote_asset") or "").upper(), m.get("oi_lq_vol_denominated_in") == "BASE_ASSET")
             for m in ca_get("/future-markets", key)
             if m.get("is_perpetual") and (m.get("base_asset") or "").upper() == "XAU"
             and names.get(m["exchange"]) in WITH_DATA}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
-def ca_history(key, path, symbols, interval, span):
+def ca_history(key, path, symbols, interval, span, in_usd=False):
     now = int(time.time())
-    extra = {"convert_to_usd": "true"} if "open-interest" in path else {}
+    extra = {"convert_to_usd": "true"} if in_usd else {}
     data = ca_get(path, key, symbols=",".join(symbols), interval=interval, **{"from": now - span, "to": now}, **extra)
     return {x["symbol"]: x["history"] for x in data}
 
@@ -63,27 +69,70 @@ def to_time(values, unit):
     return pd.to_datetime(pd.Series(values, dtype="float64"), unit=unit, utc=True).dt.tz_convert(IST)
 
 
-def oi_by_exchange(key, rng):
-    """Wide table: time index, one USD column per exchange group."""
-    span, interval = RANGES[rng][:2]
-    mk = markets(key)
+def coinalyze_oi(key, exchange, period, px):
+    """Open interest in ounces, indexed by bar time."""
+    bar, name, bars = PERIODS[period]
+    mk = {s: m for s, m in markets(key).items() if exchange == "All" or m[0] == exchange}
     cols = {}
-    for sym, h in ca_history(key, "/open-interest-history", tuple(sorted(mk)), interval, span).items():
-        if h:
-            name = mk[sym][0] if mk[sym][0] in MAIN else "Other"
-            cols.setdefault(name, []).append(pd.Series([p["c"] for p in h], index=[p["t"] for p in h], dtype=float))
+    for ounces in (True, False):
+        syms = tuple(sorted(s for s, m in mk.items() if m[3] == ounces))
+        if not syms:
+            continue
+        for sym, h in ca_history(key, "/open-interest-history", syms, name, bar * bars, not ounces).items():
+            if h:
+                x = pd.Series([p["c"] for p in h], index=[int(p["t"]) for p in h], dtype=float)
+                cols.setdefault(mk[sym][0], []).append(x if ounces else x / px.reindex(x.index, method="nearest"))
     if not cols:
-        return pd.DataFrame()
+        return pd.Series(dtype=float)
     # fill gaps per contract before adding, so one late feed does not look like a drop
-    wide = {n: pd.concat(s, axis=1).sort_index().ffill().sum(axis=1) for n, s in cols.items()}
-    df = pd.concat(wide, axis=1).sort_index().ffill().fillna(0)
-    return df[[c for c in SERIES if c in df]]
+    wide = pd.concat({n: pd.concat(s, axis=1).sort_index().ffill().sum(axis=1, min_count=1)
+                      for n, s in cols.items()}, axis=1).sort_index().ffill()
+    big = [n for n in MAIN if n in wide]
+    return wide.dropna(subset=big or None).sum(axis=1)  # start where every big exchange has data
+
+
+@st.cache_resource
+def pinax_store():
+    return {}
+
+
+def pinax_oi(key, period):
+    """Hyperliquid history. Finished bars are kept, so a refresh only asks for the newest ones."""
+    period = period if period in ("1h", "4h", "1d") else "1h"
+    bar, _, bars = PERIODS[period]
+    bars = min(bars, 500)
+    store, now = pinax_store().setdefault(period, {}), int(time.time())
+    first = max(store) - bar if store else now - bar * bars
+    if store and now - pinax_store().get(period + "_read", 0) < 240:
+        return pd.Series(store).sort_index()
+
+    def page(a):  # free plan returns 10 rows per request
+        r = requests.get(PINAX, params={"coin": HL_COIN, "interval": period, "start_time": a,
+                                        "end_time": a + bar * 10 - 1, "limit": 10},
+                         headers={"Authorization": f"Bearer {key}", "X-Api-Key": key}, timeout=20)
+        r.raise_for_status()
+        return r.json().get("data", [])
+
+    with ThreadPoolExecutor(6) as pool:
+        for rows in pool.map(page, range(first // bar * bar, now, bar * 10)):
+            for x in rows:
+                t = x["timestamp"]
+                t = int(t if isinstance(t, (int, float)) else pd.Timestamp(t, tz="UTC").timestamp())
+                store[t] = float(x["long_size"])  # one side only: every long has a matching short
+    pinax_store()[period + "_read"] = now
+    return pd.Series(store, dtype=float).sort_index()
+
+
+def coinglass_oi(key, exchange, period):
+    rows = cg_history(key, "/open-interest/aggregated-history", symbol="GOLD" if exchange == "Hyperliquid" else "XAU",
+                      interval=period, limit=1000, unit="coin")
+    return pd.Series([float(r["close"]) for r in rows], index=[int(r["time"]) // 1000 for r in rows])
 
 
 def long_pct(key, rng):
     span, interval = RANGES[rng][:2]
     syms = {}
-    for s, (ex, has_ls, quote) in markets(key).items():
+    for s, (ex, has_ls, quote, _) in markets(key).items():
         if has_ls and quote == "USDT":
             syms[s] = ex
     if not syms:
@@ -125,12 +174,13 @@ def hl_samples():
     return []  # Hyperliquid has no OI history, so readings are kept while the app is awake
 
 
-@st.cache_data(ttl=300, show_spinner=False)
-def hl_candles(interval, span):
+@st.cache_data(ttl=60, show_spinner=False)
+def gold_price(period):
+    bar, _, bars = PERIODS[period]
     now = int(time.time() * 1000)
-    rows = hl_post(type="candleSnapshot", req={"coin": HL_COIN, "interval": interval,
-                                               "startTime": now - span * 1000, "endTime": now})
-    return pd.DataFrame({"Time": to_time([r["t"] for r in rows], "ms"), "Price": [float(r["c"]) for r in rows]})
+    rows = hl_post(type="candleSnapshot", req={"coin": HL_COIN, "interval": period,
+                                               "startTime": now - bar * bars * 1000, "endTime": now})
+    return pd.Series([float(r["c"]) for r in rows], index=[int(r["t"]) // 1000 for r in rows], dtype=float)
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
@@ -165,15 +215,19 @@ def usd(x):
     return f"${x:,.0f}"
 
 
+def short(x):
+    for u, d in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
+        if abs(x) >= d:
+            return f"{x / d:,.1f}{u}"
+    return f"{x:,.0f}"
+
+
 def pct(new, old):
     return f"{(new / old - 1) * 100:+.2f}%" if old else None
 
 
 def time_axis():
     return alt.X("Time:T", title=None)
-
-
-USD_AXIS = alt.Axis(title=None, labelExpr="'$' + replace(format(datum.value, '.3~s'), 'G', 'B')", tickCount=5)
 
 
 def line(df, y, axis, tip_fmt, height=200, zero=False, color=None):
@@ -192,24 +246,43 @@ def line(df, y, axis, tip_fmt, height=200, zero=False, color=None):
     ).properties(height=height)
 
 
-def stacked(df):
-    pal = palette()
-    wide = df.reset_index(names="t")
-    wide["Time"] = to_time(wide["t"], "s")
-    names = list(df.columns)
-    wide["Total"] = wide[names].sum(axis=1)
-    long = wide.melt(["Time"], names, "Exchange", "OI")
-    long["o"] = long["Exchange"].map({n: i for i, n in enumerate(SERIES)})
-    hover = alt.selection_point(on="pointermove", nearest=True, encodings=["x"], empty=False)
-    area = alt.Chart(long).mark_area(stroke="#191919" if dark() else "#ffffff", strokeWidth=1).encode(
-        x=time_axis(), y=alt.Y("OI:Q", stack=True, axis=USD_AXIS), order="o:Q",
-        color=alt.Color("Exchange:N", scale=alt.Scale(domain=names, range=[pal[n] for n in names]),
-                        legend=alt.Legend(orient="top", title=None)))
-    rule = alt.Chart(wide).mark_rule(color="#888").encode(
-        x=time_axis(), opacity=alt.condition(hover, alt.value(.8), alt.value(0)),
-        tooltip=[alt.Tooltip("Time:T", format="%d %b %Y %H:%M"), alt.Tooltip("Total:Q", format="$,.0f")]
-        + [alt.Tooltip(f"{n}:Q", format="$,.0f") for n in names]).add_params(hover)
-    return (area + rule).properties(height=380)
+def oi_price_chart(df, unit):
+    """Open interest as an area (right axis), price as a line (left axis), change per bar below."""
+    d = dark()
+    ink, faint, grid = ("#efefef", "#9c9c9c", "#303030") if d else ("#191919", "#666666", "#e7e7e7")
+    up, down, price = ("#0aac23", "#eb6263", "#d5d5d5") if d else ("#008a17", "#dc3c3d", "#444444")
+    x = to_time(df["t"], "s").dt.tz_localize(None)
+    pre = "$" if unit == "USD" else ""
+    lo, hi = df["OI"].min(), df["OI"].max()
+    pad = (hi - lo) * .12 or hi * .01
+    plo, phi = df["Price"].min(), df["Price"].max()
+    ppad = (phi - plo) * .08 or 1
+    f = go.Figure()
+    f.add_scatter(x=x, y=df["OI"], name="Open interest", line=dict(color=up, width=2), fill="tozeroy",
+                  fillgradient=dict(type="vertical", start=lo - pad, stop=hi, colorscale=[[0, "rgba(10,172,35,.04)"], [1, "rgba(10,172,35,.45)"]]),
+                  hovertemplate=f"{pre}%{{y:,.4s}}")
+    f.add_scatter(x=x, y=df["Price"], name="Gold price", yaxis="y2", line=dict(color=price, width=1.6),
+                  hovertemplate="$%{y:,.1f}")
+    f.add_bar(x=x, y=df["Change"], name="OI change", yaxis="y3", marker=dict(
+        color=[up if v >= 0 else down for v in df["Change"].fillna(0)], line_width=0), hovertemplate=f"{pre}%{{y:+,.3s}}")
+    for value, axis, side, text, line in ((df["OI"].iloc[-1], "y", 1, f"{pre}{short(df['OI'].iloc[-1])}", up),
+                                          (df["Price"].iloc[-1], "y2", 0, f"${df['Price'].iloc[-1]:,.0f}", price)):
+        f.add_annotation(xref="paper", x=side, yref=axis, y=value, text=f"<b>{text}</b>", showarrow=False,
+                         xanchor="left" if side else "right", bgcolor="#191919" if d else "#ffffff",
+                         bordercolor=line, borderpad=3, font=dict(color=ink, size=13))
+    axis = dict(showgrid=False, zeroline=False, tickfont=dict(color=faint, size=13), fixedrange=True)
+    f.update_layout(
+        height=620, margin=dict(l=62, r=62, t=36, b=48), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        hovermode="x unified", hoverlabel=dict(bgcolor="#262626" if d else "#ffffff", font=dict(color=ink, size=14)),
+        legend=dict(orientation="h", x=0, y=1.08, font=dict(color=ink, size=14)), bargap=.15, uirevision="keep",
+        xaxis=dict(tickfont=dict(color=faint, size=13), showgrid=False, anchor="y3", hoverformat="%d %b %Y, %H:%M",
+                   spikecolor=faint, spikethickness=1, spikedash="dot"),
+        yaxis=axis | dict(domain=[.24, 1], side="right", range=[lo - pad, hi + pad], showgrid=True, gridcolor=grid,
+                          tickformat="~s", tickprefix=pre),
+        yaxis2=axis | dict(overlaying="y", side="left", range=[plo - ppad, phi + ppad], tickformat=",.0f", tickprefix="$"),
+        yaxis3=axis | dict(domain=[0, .17], side="right", anchor="x", tickformat="~s", nticks=4, zeroline=True,
+                           zerolinecolor=grid))
+    return f
 
 
 def ls_chart(df):
@@ -233,48 +306,55 @@ def show(chart):
 
 
 # ---------------- sections ----------------
-def section_oi(key, cg_key):
-    st.header("Open interest by exchange")
-    rng = st.segmented_control("Range", list(RANGES), default="7D", key="oi_range", label_visibility="collapsed") or "7D"
-    span, _, cg_int, hl_int = RANGES[rng]
-    drawn = False
-    if cg_key:
+def section_oi(key, cg_key, px_key):
+    st.header("Gold open interest and price")
+    a, b, c = st.columns([3, 3, 2])
+    ex = a.segmented_control("Exchange", ["All", "Hyperliquid"] + MAIN, default="All", key="oi_ex") or "All"
+    period = b.segmented_control("Period", list(PERIODS), default="15m", key="oi_period") or "15m"
+    unit = c.segmented_control("Unit", ["Ounces", "USD"], default="Ounces", key="oi_unit") or "Ounces"
+    px, oi, note = gold_price(period), pd.Series(dtype=float), ""
+    if cg_key and ex in ("All", "Hyperliquid"):
         try:
-            rows = cg_history(cg_key, "/open-interest/aggregated-history", symbol="XAU", interval=cg_int, limit=1000)
-            d = pd.DataFrame({"Time": to_time([r["time"] for r in rows], "ms"), "OI": [float(r["close"]) for r in rows]})
-            d = d[d["Time"] >= pd.Timestamp.now(IST) - pd.Timedelta(seconds=span)]
-            st.metric("Total open interest", usd(d["OI"].iloc[-1]), f"{pct(d['OI'].iloc[-1], d['OI'].iloc[0])} over {rng}")
-            show(line(d, "OI", USD_AXIS, "$,.0f", 380, zero=True))
-            st.caption("Source: CoinGlass API, every exchange it tracks.")
-            drawn = True
+            oi, note = coinglass_oi(cg_key, ex, period), "Open interest from the CoinGlass API."
         except Exception as e:
-            st.warning(f"CoinGlass API: {e}. Showing exchange data from Coinalyze instead.")
-    if not drawn:
-        df = oi_by_exchange(key, rng)
-        if df.empty:
-            st.info("No open interest returned for this range.")
-            return
-        total = df.sum(axis=1)
-        cols = st.columns(1 + len(df.columns))
-        partial = rng == "All"  # exchanges join at different dates, so a % change would mislead
-        cols[0].metric("Total", usd(total.iloc[-1]),
-                       None if partial else f"{pct(total.iloc[-1], total.iloc[0])} over {rng}")
-        for c, n in zip(cols[1:], df.columns):
-            c.metric(n, usd(df[n].iloc[-1]), None if partial else pct(df[n].iloc[-1], df[n].iloc[0]))
-        show(stacked(df))
-        others = sorted({v[0] for v in markets(key).values()} - set(MAIN))
-        st.caption(f"XAU perpetuals in USD, via Coinalyze. Other = {', '.join(others) or 'none'}. "
-                   "CoinGlass also counts MEXC, Gate, Bitget and Hyperliquid, so its total is higher. "
-                   + ("The step up in July 2026 is where Binance history begins, not new money. " if partial else "") +
-                   "[Open the CoinGlass chart](https://www.coinglass.com/open-interest/XAU)")
-    try:
-        px = hl_candles(hl_int, span)
-        st.subheader("Gold price, same period")
-        show(line(px, "Price", alt.Axis(title=None, format="$,.0f", tickCount=4), "$,.1f", 170))
-        st.caption("OI up with price up: new longs driving. OI up with price down: new shorts driving. "
-                   "OI down: positions closing. Price is Hyperliquid's gold contract.")
-    except Exception as e:
-        st.caption(f"Price chart unavailable: {e}")
+            st.warning(f"CoinGlass API: {e}. Using the free sources instead.")
+    if oi.empty and ex == "Hyperliquid":
+        if px_key:
+            oi, note = pinax_oi(px_key, period), "Hyperliquid history from Pinax, one point per hour at the finest."
+        else:
+            s = hl_samples()
+            oi = pd.Series([x["oi"] for x in s], index=[int(x["t"]) for x in s], dtype=float)
+            px = pd.Series([x["px"] for x in s], index=oi.index, dtype=float)
+            note = "Only readings taken since this app last started. Hyperliquid itself publishes no history."
+            if len(s) < 5:
+                st.info("Hyperliquid publishes no open interest history. Add a free PINAX_API_KEY in Streamlit "
+                        "secrets to load it. Until then this chart fills in one reading a minute.")
+                return
+    elif oi.empty:
+        oi = coinalyze_oi(key, ex, period, px)
+        note = ("Binance, OKX, Bybit, Deribit, HTX and Kraken added together, via Coinalyze. "
+                "Starts where all the big three have data." if ex == "All" else f"{ex}, via Coinalyze.")
+    if oi.empty or px.empty:
+        st.info("No data returned for this choice.")
+        return
+    df = pd.DataFrame({"t": oi.index, "OI": oi.values})
+    df["Price"] = px.reindex(df["t"], method="nearest").values
+    df = df[df["t"] >= px.index[0]].reset_index(drop=True)
+    if unit == "USD":
+        df["OI"] *= df["Price"]
+    df["Change"] = df["OI"].diff()
+    first, last = df.iloc[0], df.iloc[-1]
+    day = df[df["t"] <= last["t"] - DAY]
+    m = st.columns(4)
+    m[0].metric("Open interest", f"{'$' if unit == 'USD' else ''}{short(last['OI'])}{'' if unit == 'USD' else ' oz'}",
+                f"{pct(last['OI'], day['OI'].iloc[-1])} 24h" if len(day) else None)
+    m[1].metric("Gold price", f"${last['Price']:,.1f}", f"{pct(last['Price'], day['Price'].iloc[-1])} 24h" if len(day) else None)
+    m[2].metric("OI over the chart", pct(last["OI"], first["OI"]))
+    m[3].metric("Price over the chart", pct(last["Price"], first["Price"]))
+    st.plotly_chart(oi_price_chart(df, unit), width="stretch", theme=None, key=f"oi_{ex}_{period}_{unit}",
+                    config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"]})
+    st.caption(note + " Green area = open interest, right axis. Line = Hyperliquid gold price, left axis. Bars = change in "
+               "open interest per period. Drag across the chart to zoom, double-click to reset.")
 
 
 @st.fragment(run_every=10)
@@ -295,11 +375,7 @@ def section_hl():
     c.metric("Funding, per hour", f"{d['funding']:+.4f}%", "longs pay shorts" if d["funding"] > 0 else "shorts pay longs",
              delta_color="off", delta_arrow="off")
     e.metric("24h volume", usd(d["vol"]))
-    if len(s) > 4:
-        show(line(pd.DataFrame({"Time": to_time([x["t"] for x in s], "s"), "OI": [x["usd"] for x in s]}),
-                  "OI", USD_AXIS, "$,.0f", 170))
     st.caption(f"Read {datetime.fromtimestamp(d['t'], IST):%H:%M:%S} IST, refreshes every 10 seconds. Market xyz:GOLD. "
-               "Hyperliquid publishes only the current figure, so the line builds up while this page is open. "
                "[Open on Hyperliquid](https://app.hyperliquid.xyz/trade/xyz:GOLD)")
 
 
@@ -384,11 +460,11 @@ def section_cme():
                "[its gold page](https://www.cmegroup.com/markets/metals/precious/gold.volume.html).")
 
 
-def render(key, cg_key=None):
+def render(key, cg_key=None, px_key=None):
     def live():
         st.caption(f"Updated {datetime.now(IST):%d %b %Y %H:%M:%S} IST. Exchange data refreshes every 5 minutes.")
         try:
-            section_oi(key, cg_key)
+            section_oi(key, cg_key, px_key)
         except Exception as e:
             st.warning(f"Open interest unavailable: {e}")
 
