@@ -136,7 +136,7 @@ def hl_post(**body):
     return r.json()
 
 
-@st.cache_data(ttl=8, show_spinner=False)
+@st.cache_data(ttl=4, show_spinner=False)
 def hl_live(coin):
     meta, ctxs = hl_post(type="metaAndAssetCtxs", dex="xyz")
     i = next(i for i, a in enumerate(meta["universe"]) if a["name"] == coin)
@@ -383,6 +383,23 @@ def section_oi(mkt, key):
                "open interest per period. Drag across the chart to zoom, double-click to reset.")
 
 
+@st.fragment(run_every=5)
+def live_price(mkt):
+    try:
+        d = hl_live(mkt.coin)
+    except Exception:
+        st.caption("Live price not reachable right now, retrying.")
+        return
+    up = d["chg"] >= 0
+    color = ("#0aac23" if up else "#eb6263") if dark() else ("#008a17" if up else "#dc3c3d")
+    st.html(f"<div style='font-size:1.3rem;font-weight:600'>{mkt.title}, live price</div>"
+            f"<div style='display:flex;flex-wrap:wrap;align-items:baseline;column-gap:22px;line-height:1.15'>"
+            f"<span style='font-size:clamp(3.2rem,9vw,5.5rem);font-weight:700;font-variant-numeric:tabular-nums'>"
+            f"${d['px']:,.{mkt.decimals}f}</span>"
+            f"<span style='font-size:1.8rem;font-weight:600;color:{color}'>{'▲' if up else '▼'} {d['chg']:+.2f}% 24h</span></div>")
+    st.caption(f"Hyperliquid, read {datetime.fromtimestamp(d['t'], IST):%H:%M:%S} IST, refreshes every 5 seconds.")
+
+
 def section_liquidations(mkt, key):
     """Positions the exchanges force-closed, in USD, over the last 1, 4, 12 and 24 hours."""
     mk = markets(key, mkt.base)
@@ -521,6 +538,7 @@ def render(mkt, key):
         except Exception as e:
             st.warning(f"Long/short unavailable: {e}")
 
+    live_price(mkt)
     if key:
         st.fragment(live, run_every=300)()
     else:
