@@ -1,4 +1,4 @@
-streamlit>=1.51
+streamlit>=1.52
 pandas>=2
 requests
 plotly>=5.20

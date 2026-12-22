@@ -186,11 +186,29 @@ def recorded():
     return pd.read_csv(io.StringIO(r.text))
 
 
-def hl_history(period):
-    """Saved readings plus this app's own newer ones, last reading per bar."""
-    bar, _, bars = PERIODS[period]
+def hl_readings():
+    """Saved readings plus this app's own newer ones."""
     live = pd.DataFrame(hl_samples(), columns=["t", "oi", "px"])
-    df = pd.concat([x for x in (recorded(), live) if len(x)] or [live]).astype(float).sort_values("t")
+    return pd.concat([x for x in (recorded(), live) if len(x)] or [live]).astype(float).sort_values("t")
+
+
+def hl_change(d, hours):
+    """(OI change in %, same in USD) against the reading nearest that many hours ago, or (n/a, when it will be ready)."""
+    h, want = hl_readings(), d["t"] - hours * 3600
+    near = h[(h["t"] - want).abs() <= 1800]
+    if len(near):
+        x = near.loc[(near["t"] - want).abs().idxmin()]
+        gap = d["usd"] - x["oi"] * x["px"]
+        return pct(d["usd"], x["oi"] * x["px"]), f"{'-' if gap < 0 else '+'}${short(abs(gap))}", "normal"
+    ready = h["t"].min() + hours * 3600 if len(h) else 0
+    when = f"ready {datetime.fromtimestamp(ready, IST):%d %b, %H:%M} IST" if ready > d["t"] else "no reading then"
+    return "n/a", when, "off"
+
+
+def hl_history(period):
+    """Last reading per bar."""
+    bar, _, bars = PERIODS[period]
+    df = hl_readings()
     df = df.groupby(df["t"] // bar * bar).last().tail(bars)
     df.index = df.index.astype(int)
     return df
@@ -411,12 +429,20 @@ def section_hl():
     if not s or d["t"] - s[-1]["t"] >= 55:
         s.append(d)
         del s[:-4320]
-    a, b, c, e = st.columns(4)
-    a.metric("Open interest", usd(d["usd"]))
-    b.metric("Price", f"${d['px']:,.1f}", f"{d['chg']:+.2f}% 24h")
-    c.metric("Funding, per hour", f"{d['funding']:+.4f}%", "longs pay shorts" if d["funding"] > 0 else "shorts pay longs",
-             delta_color="off", delta_arrow="off")
-    e.metric("24h volume", usd(d["vol"]))
+    with st.container(horizontal=True, gap="large"):
+        st.metric("Open interest", usd(d["usd"]), width="content")
+        for hours in (4, 24):
+            try:
+                value, gap, color = hl_change(d, hours)
+            except Exception:
+                value, gap, color = "n/a", "saved readings not reachable", "off"
+            st.metric(f"OI change, {hours}h", value, gap, delta_color=color,
+                      delta_arrow="auto" if color == "normal" else "off", width="content")
+        st.metric("Price", f"${d['px']:,.1f}", f"{d['chg']:+.2f}% 24h", width="content")
+        st.metric("Funding, per hour", f"{d['funding']:+.4f}%",
+                  "longs pay shorts" if d["funding"] > 0 else "shorts pay longs",
+                  delta_color="off", delta_arrow="off", width="content")
+        st.metric("24h volume", usd(d["vol"]), width="content")
     st.caption(f"Read {datetime.fromtimestamp(d['t'], IST):%H:%M:%S} IST, refreshes every 10 seconds. Market xyz:GOLD. "
                "[Open on Hyperliquid](https://app.hyperliquid.xyz/trade/xyz:GOLD)")
 
