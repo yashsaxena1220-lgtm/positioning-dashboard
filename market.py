@@ -39,7 +39,9 @@ class Market:
     id: str          # widget keys and the recorded file name
     title: str
     price: str       # name of the price line
-    base: str        # base asset on Coinalyze
+    base: str        # base asset on Coinalyze, open interest
+    exchanges: tuple  # main exchanges for it, as buttons
+    ls_base: str     # base asset on Coinalyze, long/short
     coin: str        # Hyperliquid market
     hl_url: str
     cftc: str        # CFTC contract code
@@ -50,9 +52,9 @@ class Market:
     since: str       # first saved Hyperliquid reading
 
 
-GOLD = Market("gold", "Gold", "Gold price", "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
+GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
               "088691", "COMEX gold", "https://www.cmegroup.com/markets/metals/precious/gold.volume.html", 1, 0, "22 Dec 2026")
-WTI = Market("wti", "WTI crude oil", "WTI price", "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
+WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
              2, 1, "22 Dec 2026")
 
@@ -109,14 +111,14 @@ def coinalyze_oi(mkt, key, exchange, period, px):
     # fill gaps per contract before adding, so one late feed does not look like a drop
     wide = pd.concat({n: pd.concat(s, axis=1).sort_index().ffill().sum(axis=1, min_count=1)
                       for n, s in cols.items()}, axis=1).sort_index().ffill()
-    big = [n for n in MAIN if n in wide]
+    big = [n for n in mkt.exchanges if n in wide]
     return wide.dropna(subset=big or None).sum(axis=1)  # start where every big exchange has data
 
 
 def long_pct(mkt, key, rng):
     span, interval = RANGES[rng]
     syms = {}
-    for s, (ex, has_ls, quote, _) in markets(key, mkt.base).items():
+    for s, (ex, has_ls, quote, _) in markets(key, mkt.ls_base).items():
         if has_ls and quote == "USDT":
             syms[s] = ex
     if not syms:
@@ -230,7 +232,7 @@ def usd(x):
 def short(x):
     for u, d in (("B", 1e9), ("M", 1e6), ("K", 1e3)):
         if abs(x) >= d:
-            return f"{x / d:,.1f}{u}"
+            return f"{x / d:,.{2 if abs(x) < 10 * d else 1}f}{u}"
     return f"{x:,.0f}"
 
 
@@ -323,11 +325,11 @@ def load_oi(mkt, key, ex, period):
         h = hl_history(mkt, period)
         return h["oi"], h["px"], f"Recorded by this dashboard about every 15 minutes since {mkt.since}."
     px = price(mkt.coin, period)
-    names = sorted({m[0] for m in markets(key, mkt.base).values()}, key=lambda n: (n not in MAIN, n))
+    names = sorted({m[0] for m in markets(key, mkt.base).values()}, key=lambda n: (n not in mkt.exchanges, n))
     names = [n.replace("Huobi", "HTX") for n in names]
     return coinalyze_oi(mkt, key, ex, period, px), px, (
         f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze. "
-        "Starts where all the big three have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze.")
+        f"Starts where {', '.join(mkt.exchanges)} all have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze.")
 
 
 def look_back(y, hours):
@@ -340,7 +342,7 @@ def look_back(y, hours):
 def section_oi(mkt, key):
     st.header(f"{mkt.title} open interest and price")
     a, b = st.columns(2)
-    ex = a.segmented_control("Exchange", ["All", "Hyperliquid"] + MAIN, default="All", key=f"{mkt.id}_oi_ex") or "All"
+    ex = a.segmented_control("Exchange", ["All", *mkt.exchanges, "Hyperliquid"], default="All", key=f"{mkt.id}_oi_ex") or "All"
     period = b.segmented_control("Period", list(PERIODS), default="15m", key=f"{mkt.id}_oi_period") or "15m"
     try:
         oi, px, note = load_oi(mkt, key, ex, period)
