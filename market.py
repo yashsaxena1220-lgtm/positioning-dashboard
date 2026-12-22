@@ -6,10 +6,10 @@ from datetime import datetime, timedelta, timezone
 
 import altair as alt
 import pandas as pd
-import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+import chart
 import mcx
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -63,6 +63,7 @@ class Market:
     mcx_options: bool = False  # show MCX option totals
     only: tuple = ()  # count just these exchanges; empty means every one with data
     report: tuple = COMMODITY  # which CFTC report covers it
+    coin_unit: str = ""  # offer this unit beside USD
 
 
 GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
@@ -77,11 +78,11 @@ WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", 
 BTC = Market("btc", "Bitcoin", "BTC price", "BTC", ("Binance", "Bybit", "Hyperliquid"), "BTC", "BTC",
              "https://app.hyperliquid.xyz/trade/BTC", "133741", "CME Bitcoin",
              "https://www.cmegroup.com/markets/cryptocurrencies/bitcoin/bitcoin.volume.html", 0, 0, "", liquidations=True,
-             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL)
+             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL, coin_unit="BTC")
 ETH = Market("eth", "Ethereum", "ETH price", "ETH", ("Binance", "Bybit", "Hyperliquid"), "ETH", "ETH",
              "https://app.hyperliquid.xyz/trade/ETH", "146021", "CME Ether",
              "https://www.cmegroup.com/markets/cryptocurrencies/ether/ether.volume.html", 1, 0, "", liquidations=True,
-             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL)
+             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL, coin_unit="ETH")
 
 
 # ---------------- data ----------------
@@ -290,44 +291,6 @@ def line(df, y, axis, tip_fmt, height=200, zero=False, color=None):
     ).properties(height=height)
 
 
-def oi_price_chart(mkt, df):
-    """Open interest as an area (right axis), price as a line (left axis), change per bar below."""
-    d = dark()
-    ink, faint, grid = ("#efefef", "#9c9c9c", "#303030") if d else ("#191919", "#666666", "#e7e7e7")
-    up, down, line_color = ("#0aac23", "#eb6263", "#d5d5d5") if d else ("#008a17", "#dc3c3d", "#444444")
-    x = to_time(df["t"], "s").dt.tz_localize(None)
-    lo, hi = df["OI"].min(), df["OI"].max()
-    pad = (hi - lo) * .12 or hi * .01
-    plo, phi = df["Price"].min(), df["Price"].max()
-    ppad = (phi - plo) * .08 or 1
-    f = go.Figure()
-    f.add_scatter(x=x, y=df["OI"], name="Open interest", line=dict(color=up, width=2), fill="tozeroy",
-                  fillgradient=dict(type="vertical", start=lo - pad, stop=hi, colorscale=[[0, "rgba(10,172,35,.04)"], [1, "rgba(10,172,35,.45)"]]),
-                  text=["$" + short(v) for v in df["OI"]], hovertemplate="%{text}", mode="lines")
-    f.add_scatter(x=x, y=df["Price"], name=mkt.price, yaxis="y2", line=dict(color=line_color, width=1.6),
-                  hovertemplate=f"$%{{y:,.{mkt.decimals}f}}")
-    f.add_bar(x=x, y=df["Change"], name="OI change", yaxis="y3", hovertext=[f"{'+' if v >= 0 else '-'}${short(abs(v))}" for v in df["Change"].fillna(0)], marker=dict(
-        color=[up if v >= 0 else down for v in df["Change"].fillna(0)], line_width=0), hovertemplate="%{hovertext}")
-    for value, axis, side, text, line in ((df["OI"].iloc[-1], "y", 1, f"${short(df['OI'].iloc[-1])}", up),
-                                          (df["Price"].iloc[-1], "y2", 0, f"${df['Price'].iloc[-1]:,.{mkt.tag_decimals}f}", line_color)):
-        f.add_annotation(xref="paper", x=side, yref=axis, y=value, text=f"<b>{text}</b>", showarrow=False,
-                         xanchor="left" if side else "right", bgcolor="#191919" if d else "#ffffff",
-                         bordercolor=line, borderpad=3, font=dict(color=ink, size=13))
-    axis = dict(showgrid=False, zeroline=False, tickfont=dict(color=faint, size=13), fixedrange=True)
-    f.update_layout(
-        height=620, margin=dict(l=80, r=80, t=36, b=56), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        hovermode="x unified", hoverlabel=dict(bgcolor="#262626" if d else "#ffffff", font=dict(color=ink, size=14)),
-        legend=dict(orientation="h", x=0, y=1.08, font=dict(color=ink, size=14)), bargap=.15, uirevision="keep",
-        xaxis=dict(tickfont=dict(color=faint, size=13), showgrid=False, anchor="y3", hoverformat="%d %b %Y, %H:%M",
-                   spikecolor=faint, spikethickness=1, spikedash="dot"),
-        yaxis=axis | dict(domain=[.24, 1], side="right", range=[lo - pad, hi + pad], showgrid=True, gridcolor=grid,
-                          exponentformat="B", tickprefix="$"),
-        yaxis2=axis | dict(overlaying="y", side="left", range=[plo - ppad, phi + ppad], tickformat=f",.{mkt.tag_decimals}f", tickprefix="$"),
-        yaxis3=axis | dict(domain=[0, .17], side="right", anchor="x", exponentformat="B", nticks=4, zeroline=True,
-                           zerolinecolor=grid))
-    return f
-
-
 def ls_chart(df):
     d = df.assign(Time=to_time(df["t"].values, "s").values)
     d["Time"] = pd.to_datetime(d["Time"], utc=True).dt.tz_convert(IST)
@@ -372,9 +335,13 @@ def look_back(y, hours):
 
 def section_oi(mkt, key):
     st.header(f"{mkt.title} open interest and price")
-    a, b = st.columns(2)
-    ex = a.segmented_control("Exchange", list(dict.fromkeys(["All", *mkt.exchanges, "Hyperliquid"])), default="All", key=f"{mkt.id}_oi_ex") or "All"
-    period = b.segmented_control("Period", list(PERIODS), default="15m", key=f"{mkt.id}_oi_period") or "15m"
+    tiles = st.container(horizontal=True, gap="large")  # filled below, so the switches sit right above the chart
+    with st.container(horizontal=True, gap="large"):
+        ex = st.segmented_control("Exchange", list(dict.fromkeys(["All", *mkt.exchanges, "Hyperliquid"])), default="All",
+                                  key=f"{mkt.id}_oi_ex", width="content") or "All"
+        period = st.segmented_control("Period", list(PERIODS), default="15m", key=f"{mkt.id}_oi_period", width="content") or "15m"
+        coins = bool(mkt.coin_unit) and st.segmented_control("Unit", ["USD", mkt.coin_unit], default="USD",
+                                                             key=f"{mkt.id}_oi_unit", width="content") == mkt.coin_unit
     try:
         oi, px, note = load_oi(mkt, key, ex, period)
         # look-backs always use 15-minute bars, whatever the chart shows
@@ -392,24 +359,29 @@ def section_oi(mkt, key):
     df = pd.DataFrame({"t": oi.index, "OI": oi.values})
     df["Price"] = px.reindex(df["t"], method="nearest").values
     df = df[df["t"] >= px.index[0]].reset_index(drop=True)
-    df["OI"] *= df["Price"]  # shown in USD
+    worth = df["OI"].iloc[-1] * df["Price"].iloc[-1]
+    held = df["OI"].iloc[-1]
+    if not coins:
+        df["OI"] *= df["Price"]
+    pre, post = ("", f" {mkt.coin_unit}") if coins else ("$", "")
     df["Change"] = df["OI"].diff()
     first, last = df.iloc[0], df.iloc[-1]
-    with st.container(horizontal=True, gap="large"):
-        st.metric("Open interest", f"${short(last['OI'])}", width="content")
+    with tiles:
+        st.metric("Open interest", f"${short(worth)}", f"{short(held)}{post}" if coins else None, delta_color="off",
+                  delta_arrow="off", width="content")
+        y = oi15 if coins else oi15 * px15.reindex(oi15.index, method="nearest")
         for hours in (4, 24):
-            now, then = look_back(oi15 * px15.reindex(oi15.index, method="nearest"), hours) if len(oi15) else (None, None)
+            now, then = look_back(y, hours) if len(oi15) else (None, None)
             gap = None if then is None else now - then
             st.metric(f"OI change, {hours}h", "n/a" if gap is None else pct(now, then), None if gap is None else
-                      f"{'-' if gap < 0 else '+'}${short(abs(gap))}", width="content")
+                      f"{'-' if gap < 0 else '+'}{pre}{short(abs(gap))}{post}", width="content")
         now, then = look_back(px15, 24) if len(px15) else (last["Price"], None)
         st.metric(mkt.price, f"${last['Price']:,.{mkt.decimals}f}", None if then is None else f"{pct(now, then)} 24h", width="content")
         st.metric("OI over the chart", pct(last["OI"], first["OI"]), width="content")
         st.metric("Price over the chart", pct(last["Price"], first["Price"]), width="content")
-    st.plotly_chart(oi_price_chart(mkt, df), width="stretch", theme=None, key=f"{mkt.id}_oi_{ex}_{period}",
-                    config={"displaylogo": False, "modeBarButtonsToRemove": ["select2d", "lasso2d"]})
+    chart.show(df, mkt.price, mkt.decimals, pre, post, f"{mkt.id}_{ex}_{period}_{'coin' if coins else 'usd'}", dark())
     st.caption(note + " Green area = open interest, right axis. Line = Hyperliquid price, left axis. Bars = change in "
-               "open interest per period. Drag across the chart to zoom, double-click to reset.")
+               "open interest per period. Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click.")
 
 
 @st.fragment(run_every=5)
