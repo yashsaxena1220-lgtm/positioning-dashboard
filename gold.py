@@ -1,4 +1,5 @@
 """Gold (XAU) view: full open interest chart, live Hyperliquid OI, long/short, CME positioning."""
+import io
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
@@ -15,6 +16,7 @@ CG = "https://open-api-v4.coinglass.com/api/futures"
 HL = "https://api.hyperliquid.xyz/info"
 CFTC = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
 HL_COIN = "xyz:GOLD"
+RECORDED = "https://raw.githubusercontent.com/yashsaxena1220-lgtm/positioning-dashboard/data/gold_oi.csv"
 PINAX = "https://api.pinax.network/v1/hyperliquid/markets/oi"
 # chart period: (seconds per bar, Coinalyze name, bars shown)
 PERIODS = {"5m": (300, "5min", 1000), "15m": (900, "15min", 1000), "1h": (3600, "1hour", 1000),
@@ -174,6 +176,26 @@ def hl_samples():
     return []  # Hyperliquid has no OI history, so readings are kept while the app is awake
 
 
+@st.cache_data(ttl=300, show_spinner=False)
+def recorded():
+    """Readings saved every 15 minutes by .github/workflows/record.yml."""
+    r = requests.get(RECORDED, timeout=20)
+    if r.status_code == 404:  # nothing saved yet
+        return pd.DataFrame(columns=["t", "oi", "px"], dtype=float)
+    r.raise_for_status()
+    return pd.read_csv(io.StringIO(r.text))
+
+
+def hl_history(period):
+    """Saved readings plus this app's own newer ones, last reading per bar."""
+    bar, _, bars = PERIODS[period]
+    live = pd.DataFrame(hl_samples(), columns=["t", "oi", "px"])
+    df = pd.concat([x for x in (recorded(), live) if len(x)] or [live]).astype(float).sort_values("t")
+    df = df.groupby(df["t"] // bar * bar).last().tail(bars)
+    df.index = df.index.astype(int)
+    return df
+
+
 @st.cache_data(ttl=60, show_spinner=False)
 def gold_price(period):
     bar, _, bars = PERIODS[period]
@@ -322,14 +344,17 @@ def section_oi(key, cg_key, px_key):
         if px_key:
             oi, note = pinax_oi(px_key, period), "Hyperliquid history from Pinax, one point per hour at the finest."
         else:
-            s = hl_samples()
-            oi = pd.Series([x["oi"] for x in s], index=[int(x["t"]) for x in s], dtype=float)
-            px = pd.Series([x["px"] for x in s], index=oi.index, dtype=float)
-            note = "Only readings taken since this app last started. Hyperliquid itself publishes no history."
-            if len(s) < 5:
-                st.info("Hyperliquid publishes no open interest history. Add a free PINAX_API_KEY in Streamlit "
-                        "secrets to load it. Until then this chart fills in one reading a minute.")
+            try:
+                h = hl_history(period)
+            except Exception as e:
+                st.warning(f"Saved Hyperliquid readings not reachable right now: {e}")
                 return
+            if len(h) < 3:
+                st.info("Hyperliquid publishes no open interest history, so this dashboard records its own every "
+                        "15 minutes, from 22 Dec 2026. Not enough readings for this period yet: try a shorter one.")
+                return
+            oi, px = h["oi"], h["px"]
+            note = "Recorded by this dashboard about every 15 minutes since 22 Dec 2026."
     elif oi.empty:
         oi = coinalyze_oi(key, ex, period, px)
         note = ("Binance, OKX, Bybit, Deribit, HTX and Kraken added together, via Coinalyze. "
