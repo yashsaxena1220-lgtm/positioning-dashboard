@@ -15,6 +15,7 @@ CFTC = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
 HL_COIN = "xyz:GOLD"
 MAIN = ["Binance", "OKX", "Bybit"]
 SERIES = MAIN + ["Other"]
+WITH_DATA = set(MAIN) | {"Deribit", "Huobi", "Kraken"}  # Coinalyze lists more, but has no gold OI for them
 DAY = 86400
 # range: (seconds, Coinalyze interval, CoinGlass interval, Hyperliquid candle interval)
 RANGES = {"24H": (DAY, "15min", "4h", "15m"), "7D": (7 * DAY, "1hour", "4h", "1h"),
@@ -46,7 +47,8 @@ def markets(key):
     return {m["symbol"]: (names.get(m["exchange"], m["exchange"]), bool(m.get("has_long_short_ratio_data")),
                           (m.get("quote_asset") or "").upper())
             for m in ca_get("/future-markets", key)
-            if m.get("is_perpetual") and (m.get("base_asset") or "").upper() == "XAU"}
+            if m.get("is_perpetual") and (m.get("base_asset") or "").upper() == "XAU"
+            and names.get(m["exchange"]) in WITH_DATA}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -232,7 +234,7 @@ def show(chart):
 
 # ---------------- sections ----------------
 def section_oi(key, cg_key):
-    st.header("Open interest, all exchanges")
+    st.header("Open interest by exchange")
     rng = st.segmented_control("Range", list(RANGES), default="7D", key="oi_range", label_visibility="collapsed") or "7D"
     span, _, cg_int, hl_int = RANGES[rng]
     drawn = False
@@ -254,13 +256,16 @@ def section_oi(key, cg_key):
             return
         total = df.sum(axis=1)
         cols = st.columns(1 + len(df.columns))
-        cols[0].metric("Total", usd(total.iloc[-1]), f"{pct(total.iloc[-1], total.iloc[0])} over {rng}")
+        partial = rng == "All"  # exchanges join at different dates, so a % change would mislead
+        cols[0].metric("Total", usd(total.iloc[-1]),
+                       None if partial else f"{pct(total.iloc[-1], total.iloc[0])} over {rng}")
         for c, n in zip(cols[1:], df.columns):
-            c.metric(n, usd(df[n].iloc[-1]), pct(df[n].iloc[-1], df[n].iloc[0]))
+            c.metric(n, usd(df[n].iloc[-1]), None if partial else pct(df[n].iloc[-1], df[n].iloc[0]))
         show(stacked(df))
         others = sorted({v[0] for v in markets(key).values()} - set(MAIN))
         st.caption(f"XAU perpetuals in USD, via Coinalyze. Other = {', '.join(others) or 'none'}. "
-                   "CoinGlass also counts MEXC, Gate, Bitget and smaller venues, so its total is higher. "
+                   "CoinGlass also counts MEXC, Gate, Bitget and Hyperliquid, so its total is higher. "
+                   + ("The step up in July 2026 is where Binance history begins, not new money. " if partial else "") +
                    "[Open the CoinGlass chart](https://www.coinglass.com/open-interest/XAU)")
     try:
         px = hl_candles(hl_int, span)
