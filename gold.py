@@ -356,10 +356,10 @@ def oi_change(oi, px, unit, hours):
 
 def section_oi(key, cg_key, px_key):
     st.header("Gold open interest and price")
-    a, b, c = st.columns([5, 3, 2])
+    a, b = st.columns(2)
     ex = a.segmented_control("Exchange", ["All", "Hyperliquid"] + MAIN, default="All", key="oi_ex") or "All"
     period = b.segmented_control("Period", list(PERIODS), default="15m", key="oi_period") or "15m"
-    unit = c.segmented_control("Unit", ["Ounces", "USD"], default="Ounces", key="oi_unit") or "Ounces"
+    unit = "USD"
     try:
         oi, px, note = load_oi(key, cg_key, px_key, ex, period)
         # look-backs always use 15-minute bars, whatever the chart shows
@@ -412,7 +412,7 @@ def section_hl():
         s.append(d)
         del s[:-4320]
     a, b, c, e = st.columns(4)
-    a.metric("Open interest", usd(d["usd"]), f"{d['oi']:,.0f} oz", delta_color="off", delta_arrow="off")
+    a.metric("Open interest", usd(d["usd"]))
     b.metric("Price", f"${d['px']:,.1f}", f"{d['chg']:+.2f}% 24h")
     c.metric("Funding, per hour", f"{d['funding']:+.4f}%", "longs pay shorts" if d["funding"] > 0 else "shorts pay longs",
              delta_color="off", delta_arrow="off")
