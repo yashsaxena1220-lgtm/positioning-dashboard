@@ -260,11 +260,11 @@ def oi_price_chart(df, unit):
     f = go.Figure()
     f.add_scatter(x=x, y=df["OI"], name="Open interest", line=dict(color=up, width=2), fill="tozeroy",
                   fillgradient=dict(type="vertical", start=lo - pad, stop=hi, colorscale=[[0, "rgba(10,172,35,.04)"], [1, "rgba(10,172,35,.45)"]]),
-                  hovertemplate=f"{pre}%{{y:,.4s}}")
+                  text=[pre + short(v) for v in df["OI"]], hovertemplate="%{text}", mode="lines")
     f.add_scatter(x=x, y=df["Price"], name="Gold price", yaxis="y2", line=dict(color=price, width=1.6),
                   hovertemplate="$%{y:,.1f}")
-    f.add_bar(x=x, y=df["Change"], name="OI change", yaxis="y3", marker=dict(
-        color=[up if v >= 0 else down for v in df["Change"].fillna(0)], line_width=0), hovertemplate=f"{pre}%{{y:+,.3s}}")
+    f.add_bar(x=x, y=df["Change"], name="OI change", yaxis="y3", hovertext=[f"{'+' if v >= 0 else '-'}{pre}{short(abs(v))}" for v in df["Change"].fillna(0)], marker=dict(
+        color=[up if v >= 0 else down for v in df["Change"].fillna(0)], line_width=0), hovertemplate="%{hovertext}")
     for value, axis, side, text, line in ((df["OI"].iloc[-1], "y", 1, f"{pre}{short(df['OI'].iloc[-1])}", up),
                                           (df["Price"].iloc[-1], "y2", 0, f"${df['Price'].iloc[-1]:,.0f}", price)):
         f.add_annotation(xref="paper", x=side, yref=axis, y=value, text=f"<b>{text}</b>", showarrow=False,
@@ -272,15 +272,15 @@ def oi_price_chart(df, unit):
                          bordercolor=line, borderpad=3, font=dict(color=ink, size=13))
     axis = dict(showgrid=False, zeroline=False, tickfont=dict(color=faint, size=13), fixedrange=True)
     f.update_layout(
-        height=620, margin=dict(l=62, r=62, t=36, b=48), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        height=620, margin=dict(l=62, r=80, t=36, b=56), paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
         hovermode="x unified", hoverlabel=dict(bgcolor="#262626" if d else "#ffffff", font=dict(color=ink, size=14)),
         legend=dict(orientation="h", x=0, y=1.08, font=dict(color=ink, size=14)), bargap=.15, uirevision="keep",
         xaxis=dict(tickfont=dict(color=faint, size=13), showgrid=False, anchor="y3", hoverformat="%d %b %Y, %H:%M",
                    spikecolor=faint, spikethickness=1, spikedash="dot"),
         yaxis=axis | dict(domain=[.24, 1], side="right", range=[lo - pad, hi + pad], showgrid=True, gridcolor=grid,
-                          tickformat="~s", tickprefix=pre),
+                          exponentformat="B", tickprefix=pre),
         yaxis2=axis | dict(overlaying="y", side="left", range=[plo - ppad, phi + ppad], tickformat=",.0f", tickprefix="$"),
-        yaxis3=axis | dict(domain=[0, .17], side="right", anchor="x", tickformat="~s", nticks=4, zeroline=True,
+        yaxis3=axis | dict(domain=[0, .17], side="right", anchor="x", exponentformat="B", nticks=4, zeroline=True,
                            zerolinecolor=grid))
     return f
 
@@ -308,7 +308,7 @@ def show(chart):
 # ---------------- sections ----------------
 def section_oi(key, cg_key, px_key):
     st.header("Gold open interest and price")
-    a, b, c = st.columns([3, 3, 2])
+    a, b, c = st.columns([5, 3, 2])
     ex = a.segmented_control("Exchange", ["All", "Hyperliquid"] + MAIN, default="All", key="oi_ex") or "All"
     period = b.segmented_control("Period", list(PERIODS), default="15m", key="oi_period") or "15m"
     unit = c.segmented_control("Unit", ["Ounces", "USD"], default="Ounces", key="oi_unit") or "Ounces"
@@ -345,10 +345,11 @@ def section_oi(key, cg_key, px_key):
     df["Change"] = df["OI"].diff()
     first, last = df.iloc[0], df.iloc[-1]
     day = df[df["t"] <= last["t"] - DAY]
+    span = "since daily open" if period == "1d" else "24h"
     m = st.columns(4)
     m[0].metric("Open interest", f"{'$' if unit == 'USD' else ''}{short(last['OI'])}{'' if unit == 'USD' else ' oz'}",
-                f"{pct(last['OI'], day['OI'].iloc[-1])} 24h" if len(day) else None)
-    m[1].metric("Gold price", f"${last['Price']:,.1f}", f"{pct(last['Price'], day['Price'].iloc[-1])} 24h" if len(day) else None)
+                f"{pct(last['OI'], day['OI'].iloc[-1])} {span}" if len(day) else None)
+    m[1].metric("Gold price", f"${last['Price']:,.1f}", f"{pct(last['Price'], day['Price'].iloc[-1])} {span}" if len(day) else None)
     m[2].metric("OI over the chart", pct(last["OI"], first["OI"]))
     m[3].metric("Price over the chart", pct(last["Price"], first["Price"]))
     st.plotly_chart(oi_price_chart(df, unit), width="stretch", theme=None, key=f"oi_{ex}_{period}_{unit}",
