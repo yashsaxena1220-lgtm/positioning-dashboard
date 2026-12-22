@@ -1,31 +1,19 @@
 # Positioning Dashboard
 
-Streamlit app showing open interest and long/short positioning for Gold, Silver, WTI crude, BTC and ETH, using the biggest exchange for each.
+Streamlit app for open interest and long/short positioning. One page per market, all built by `market.py`.
 
-| Asset | Exchange | Data | Updates |
-|---|---|---|---|
-| Gold | COMEX | CME daily OI + CFTC COT managed money | Daily / weekly |
-| Silver | COMEX | CME daily OI + CFTC COT managed money | Daily / weekly |
-| WTI | NYMEX | CME daily OI + CFTC COT managed money | Daily / weekly |
-| BTC | Binance | L/S account ratio + OI, last 4h | Live, every 5 min |
-| ETH | Binance | L/S account ratio + OI, last 4h | Live, every 5 min |
+| Section | Source | Updates |
+|---|---|---|
+| Open interest and price | Coinalyze (Binance, OKX, Bybit and others), price from Hyperliquid | 5 min |
+| Hyperliquid, live | Hyperliquid API, plus readings saved by `.github/workflows/record.yml` on the `data` branch | 10 sec |
+| Long / short, exchanges | Coinalyze | 5 min |
+| Long / short, CME | CFTC Commitments of Traders | Twice a week |
 
-CME only publishes open interest once a day, so intraday COMEX OI does not exist. If Binance blocks the server's region, crypto falls back to OKX.
+To add a market: add a `Market(...)` in `market.py`, list it in `PAGES` in `app.py`, and add its pair to `record.yml`.
 
-## Run locally
+## Setup
 
-```
-pip install -r requirements.txt
-streamlit run app.py
-```
+Get a free API key at coinalyze.net and add `COINALYZE_API_KEY = "your-key"` in Streamlit secrets.
 
-`market_positioning_report.py` is the same report as a terminal script.
-
-## Live data for all 5 assets (Coinalyze)
-
-1. Get a free API key at coinalyze.net (account > API).
-2. Streamlit Cloud: app > Settings > Secrets, add:
-   `COINALYZE_API_KEY = "your-key"`
-3. The live table then shows gold, silver, WTI, BTC and ETH perps from the biggest exchange listing each.
-
-Without a key, the live section shows BTC and ETH only (Binance, OKX fallback).
+    pip install -r requirements.txt
+    streamlit run app.py

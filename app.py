@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 import requests
 import streamlit as st
 
-import gold
+import market
 
 IST = timezone(timedelta(hours=5, minutes=30))
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -239,9 +239,10 @@ def cot_table():
 
 # ---------------- page ----------------
 st.title("Positioning Dashboard")
-view = st.segmented_control("Market", ["Gold", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
-if view == "Gold":
-    gold.render(ca_key(), ca_key("COINGLASS_API_KEY"), ca_key("PINAX_API_KEY"))
+view = st.segmented_control("Market", ["Gold", "Crude oil", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
+PAGES = {"Gold": market.GOLD, "Crude oil": market.WTI}
+if view in PAGES:
+    market.render(PAGES[view], ca_key())
     st.stop()
 
 
