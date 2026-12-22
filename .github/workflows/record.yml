@@ -1,5 +1,5 @@
 # Hyperliquid publishes no open interest history, so this saves one reading every 15 minutes.
-# Output: gold_oi.csv and wti_oi.csv on the "data" branch (unix time, ounces or barrels, price).
+# Output: gold_oi.csv, silver_oi.csv and wti_oi.csv on the "data" branch (unix time, ounces or barrels, price).
 name: Record Hyperliquid
 on:
   schedule:
@@ -24,7 +24,7 @@ jobs:
           url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
           git clone -q --depth 1 --branch data "$url" d
           cd d
-          for pair in gold=xyz:GOLD wti=xyz:CL; do
+          for pair in gold=xyz:GOLD silver=xyz:SILVER wti=xyz:CL; do
             file="${pair%%=*}_oi.csv"
             row=$(jq -r --arg coin "${pair#*=}" '(.[0].universe | map(.name) | index($coin)) as $i | .[1][$i] | "\(now | floor),\(.openInterest),\(.markPx)"' <<< "$all")
             echo "$file $row"
