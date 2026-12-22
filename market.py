@@ -15,7 +15,7 @@ import mcx
 IST = timezone(timedelta(hours=5, minutes=30))
 CA = "https://api.coinalyze.net/v1"
 HL = "https://api.hyperliquid.xyz/info"
-CFTC = "https://publicreporting.cftc.gov/resource/72hh-3qpy.json"
+CFTC = "https://publicreporting.cftc.gov/resource/"
 RECORDED = "https://raw.githubusercontent.com/yashsaxena1220-lgtm/positioning-dashboard/data/"
 # chart period: (seconds per bar, Coinalyze name, bars shown)
 PERIODS = {"5m": (300, "5min", 1000), "15m": (900, "15min", 1000), "1h": (3600, "1hour", 1000),
@@ -27,13 +27,20 @@ DAY = 86400
 # long/short range: (seconds, Coinalyze interval)
 RANGES = {"24H": (DAY, "15min"), "7D": (7 * DAY, "1hour"),
           "30D": (30 * DAY, "4hour"), "All": (3 * 365 * DAY, "daily")}
-GROUPS = {  # CFTC trader group: (long field, short field)
+COMMODITY = ("72hh-3qpy", {  # CFTC report, then trader group: (long field, short field); funds come first
     "Funds (managed money)": ("m_money_positions_long_all", "m_money_positions_short_all"),
     "Banks / swap dealers": ("swap_positions_long_all", "swap__positions_short_all"),
     "Producers / merchants": ("prod_merc_positions_long", "prod_merc_positions_short"),
     "Other large traders": ("other_rept_positions_long", "other_rept_positions_short"),
     "Small traders": ("nonrept_positions_long_all", "nonrept_positions_short_all"),
-}
+})
+FINANCIAL = ("gpe5-46if", {
+    "Hedge funds (leveraged)": ("lev_money_positions_long", "lev_money_positions_short"),
+    "Asset managers": ("asset_mgr_positions_long", "asset_mgr_positions_short"),
+    "Dealers / banks": ("dealer_positions_long_all", "dealer_positions_short_all"),
+    "Other large traders": ("other_rept_positions_long", "other_rept_positions_short"),
+    "Small traders": ("nonrept_positions_long_all", "nonrept_positions_short_all"),
+})
 
 
 @dataclass(frozen=True)
@@ -54,6 +61,8 @@ class Market:
     since: str       # first saved Hyperliquid reading
     liquidations: bool = False  # show the liquidations table
     mcx_options: bool = False  # show MCX option totals
+    only: tuple = ()  # count just these exchanges; empty means every one with data
+    report: tuple = COMMODITY  # which CFTC report covers it
 
 
 GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
@@ -64,6 +73,11 @@ SILVER = Market("silver", "Silver", "Silver price", "XAG", ("Binance", "OKX", "B
 WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
              2, 1, "22 Dec 2026", mcx_options=True)
+
+BTC = Market("btc", "Bitcoin", "BTC price", "BTC", ("Binance", "Bybit", "Hyperliquid"), "BTC", "BTC",
+             "https://app.hyperliquid.xyz/trade/BTC", "133741", "CME Bitcoin",
+             "https://www.cmegroup.com/markets/cryptocurrencies/bitcoin/bitcoin.volume.html", 0, 0, "", liquidations=True,
+             only=("Binance", "Bybit", "Hyperliquid"), report=FINANCIAL)
 
 
 # ---------------- data ----------------
@@ -78,14 +92,14 @@ def ca_get(path, key, **params):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def markets(key, base):
+def markets(key, base, only=()):
     """{symbol: (exchange, has long/short data, quote, OI is in units of the asset)} for every perpetual on it."""
     names = {e["code"]: e["name"] for e in ca_get("/exchanges", key)}
     return {m["symbol"]: (names.get(m["exchange"], m["exchange"]), bool(m.get("has_long_short_ratio_data")),
                           (m.get("quote_asset") or "").upper(), m.get("oi_lq_vol_denominated_in") == "BASE_ASSET")
             for m in ca_get("/future-markets", key)
             if m.get("is_perpetual") and (m.get("base_asset") or "").upper() == base
-            and names.get(m["exchange"]) in WITH_DATA}
+            and names.get(m["exchange"]) in (only or WITH_DATA)}
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -103,7 +117,7 @@ def to_time(values, unit):
 def coinalyze_oi(mkt, key, exchange, period, px):
     """Open interest in units of the asset (ounces, barrels), indexed by bar time."""
     bar, name, bars = PERIODS[period]
-    mk = {s: m for s, m in markets(key, mkt.base).items() if exchange == "All" or m[0] == exchange}
+    mk = {s: m for s, m in markets(key, mkt.base, mkt.only).items() if exchange == "All" or m[0] == exchange}
     cols = {}
     for in_units in (True, False):
         syms = tuple(sorted(s for s, m in mk.items() if m[3] == in_units))
@@ -125,7 +139,7 @@ def coinalyze_oi(mkt, key, exchange, period, px):
 def long_pct(mkt, key, rng):
     span, interval = RANGES[rng]
     syms = {}
-    for s, (ex, has_ls, quote, _) in markets(key, mkt.ls_base).items():
+    for s, (ex, has_ls, quote, _) in markets(key, mkt.ls_base, mkt.only).items():
         if has_ls and quote == "USDT":
             syms[s] = ex
     if not syms:
@@ -144,7 +158,7 @@ def hl_post(**body):
 
 @st.cache_data(ttl=4, show_spinner=False)
 def hl_live(coin):
-    meta, ctxs = hl_post(type="metaAndAssetCtxs", dex="xyz")
+    meta, ctxs = hl_post(type="metaAndAssetCtxs", **({"dex": coin.split(":")[0]} if ":" in coin else {}))
     i = next(i for i, a in enumerate(meta["universe"]) if a["name"] == coin)
     c = ctxs[i]
     px, oi = float(c["markPx"]), float(c["openInterest"])
@@ -167,15 +181,20 @@ def recorded(market_id):
     return pd.read_csv(io.StringIO(r.text))
 
 
-def hl_readings(mkt):
-    """Saved readings plus this app's own newer ones."""
+def hl_readings(mkt, key=None):
+    """Coinalyze history where it covers Hyperliquid, else saved readings plus this app's own newer ones."""
+    if key and "Hyperliquid" in mkt.only:
+        px = price(mkt.coin, "15m")
+        oi = coinalyze_oi(mkt, key, "Hyperliquid", "15m", px)
+        return pd.DataFrame({"t": [min(t + PERIODS["15m"][0], time.time()) for t in oi.index], "oi": oi.values,
+                             "px": px.reindex(oi.index, method="nearest").values})
     live = pd.DataFrame(hl_samples(mkt.coin), columns=["t", "oi", "px"])
     return pd.concat([x for x in (recorded(mkt.id), live) if len(x)] or [live]).astype(float).sort_values("t")
 
 
-def hl_change(mkt, d, hours):
+def hl_change(mkt, d, hours, key=None):
     """(OI change in %, same in USD) against the reading nearest that many hours ago, or (n/a, when it will be ready)."""
-    h, want = hl_readings(mkt), d["t"] - hours * 3600
+    h, want = hl_readings(mkt, key), d["t"] - hours * 3600
     near = h[(h["t"] - want).abs() <= 1800]
     if len(near):
         x = near.loc[(near["t"] - want).abs().idxmin()]
@@ -205,9 +224,9 @@ def price(coin, period):
 
 
 @st.cache_data(ttl=1800, show_spinner=False)
-def cme(code):
-    fields = ["report_date_as_yyyy_mm_dd", "open_interest_all"] + [f for g in GROUPS.values() for f in g]
-    r = requests.get(CFTC, params={"cftc_contract_market_code": code, "$select": ",".join(fields),
+def cme(report, code):
+    fields = ["report_date_as_yyyy_mm_dd", "open_interest_all"] + [f for g in dict(report[1]).values() for f in g]
+    r = requests.get(f"{CFTC}{report[0]}.json", params={"cftc_contract_market_code": code, "$select": ",".join(fields),
                                    "$order": "report_date_as_yyyy_mm_dd", "$limit": 5000}, timeout=20)
     r.raise_for_status()
     df = pd.DataFrame(r.json())
@@ -328,11 +347,11 @@ def show(chart):
 # ---------------- sections ----------------
 def load_oi(mkt, key, ex, period):
     """(open interest in units of the asset, price, note), both indexed by bar time."""
-    if ex == "Hyperliquid":
+    if ex == "Hyperliquid" and ex not in mkt.only:
         h = hl_history(mkt, period)
         return h["oi"], h["px"], f"Recorded by this dashboard about every 15 minutes since {mkt.since}."
     px = price(mkt.coin, period)
-    names = sorted({m[0] for m in markets(key, mkt.base).values()}, key=lambda n: (n not in mkt.exchanges, n))
+    names = sorted({m[0] for m in markets(key, mkt.base, mkt.only).values()}, key=lambda n: (n not in mkt.exchanges, n))
     names = [n.replace("Huobi", "HTX") for n in names]
     return coinalyze_oi(mkt, key, ex, period, px), px, (
         f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze. "
@@ -350,7 +369,7 @@ def look_back(y, hours):
 def section_oi(mkt, key):
     st.header(f"{mkt.title} open interest and price")
     a, b = st.columns(2)
-    ex = a.segmented_control("Exchange", ["All", *mkt.exchanges, "Hyperliquid"], default="All", key=f"{mkt.id}_oi_ex") or "All"
+    ex = a.segmented_control("Exchange", list(dict.fromkeys(["All", *mkt.exchanges, "Hyperliquid"])), default="All", key=f"{mkt.id}_oi_ex") or "All"
     period = b.segmented_control("Period", list(PERIODS), default="15m", key=f"{mkt.id}_oi_period") or "15m"
     try:
         oi, px, note = load_oi(mkt, key, ex, period)
@@ -408,7 +427,7 @@ def live_price(mkt):
 
 def section_liquidations(mkt, key):
     """Positions the exchanges force-closed, in USD, over the last 1, 4, 12 and 24 hours."""
-    mk = markets(key, mkt.base)
+    mk = markets(key, mkt.base, mkt.only)
     data = ca_history(key, "/liquidation-history", tuple(sorted(mk)), "5min", DAY, True)
     rows = pd.DataFrame([(p["t"], p["l"], p["s"], mk[s][0]) for s, h in data.items() for p in h],
                         columns=["t", "Long", "Short", "Exchange"])
@@ -434,7 +453,7 @@ def section_liquidations(mkt, key):
 
 
 @st.fragment(run_every=10)
-def section_hl(mkt):
+def section_hl(mkt, key=None):
     st.header("Hyperliquid, live")
     try:
         d = hl_live(mkt.coin)
@@ -449,7 +468,7 @@ def section_hl(mkt):
         st.metric("Open interest", usd(d["usd"]), width="content")
         for hours in (4, 24):
             try:
-                value, gap, color = hl_change(mkt, d, hours)
+                value, gap, color = hl_change(mkt, d, hours, key)
             except Exception:
                 value, gap, color = "n/a", "saved readings not reachable", "off"
             st.metric(f"OI change, {hours}h", value, gap, delta_color=color,
@@ -486,15 +505,18 @@ def section_ls(mkt, key):
 def section_cme(mkt):
     st.header(f"Long / short, CME Group ({mkt.venue} futures)")
     try:
-        df = cme(mkt.cftc)
+        df = cme(mkt.report, mkt.cftc)
     except Exception as e:
         st.warning(f"CFTC data unavailable: {e}")
         return
     cur, prev = df.iloc[-1], df.iloc[-2]
-    lf, sf = GROUPS["Funds (managed money)"]
+    groups = mkt.report[1]
+    lead = next(iter(groups))
+    lf, sf = groups[lead]
+    lead = lead.split(" (")[0]
     a, b, c = st.columns(3)
     share = cur[lf] / (cur[lf] + cur[sf]) * 100
-    a.metric("Funds: long / short", f"{share:.1f}% / {100 - share:.1f}%",
+    a.metric(f"{lead}: long / short", f"{share:.1f}% / {100 - share:.1f}%",
              f"L/S {cur[lf] / cur[sf]:.2f}, {cur[lf] / cur[sf] - prev[lf] / prev[sf]:+.2f} vs last report",
              delta_color="off", delta_arrow="off")
     b.metric("Open interest, contracts", f"{cur['open_interest_all']:,.0f}",
@@ -504,7 +526,7 @@ def section_cme(mkt):
     st.dataframe(pd.DataFrame([{
         "Trader group": g, "Long": cur[lo], "Short": cur[sh], "Net": cur[lo] - cur[sh],
         "Net change": (cur[lo] - cur[sh]) - (prev[lo] - prev[sh]), "L/S": cur[lo] / cur[sh] if cur[sh] else None}
-        for g, (lo, sh) in GROUPS.items()]), hide_index=True, width="stretch",
+        for g, (lo, sh) in groups.items()]), hide_index=True, width="stretch",
         column_config={k: st.column_config.NumberColumn(format="localized") for k in ("Long", "Short", "Net", "Net change")}
         | {"L/S": st.column_config.NumberColumn(format="%.2f")})
     years = {"1Y": 1, "5Y": 5, "All": 100}
@@ -512,7 +534,7 @@ def section_cme(mkt):
     d = df[df["Date"] >= cur["Date"] - pd.Timedelta(days=min(365 * years[pick], 36500))]
     left, right = st.columns(2)
     with left:
-        st.subheader("Funds, % long")
+        st.subheader(f"{lead}, % long")
         show(line(pd.DataFrame({"Time": d["Date"], "Long %": d[lf] / (d[lf] + d[sf]) * 100}), "Long %",
                   alt.Axis(title=None, labelExpr="datum.label + '%'"), ".1f", 220))
     with right:
@@ -549,7 +571,7 @@ def render(mkt, key):
         st.fragment(live, run_every=300)()
     else:
         st.error("Add COINALYZE_API_KEY in Streamlit secrets to load exchange data.")
-    section_hl(mkt)
+    section_hl(mkt, key)
     if mkt.mcx_options:
         mcx.section()
     if key:
