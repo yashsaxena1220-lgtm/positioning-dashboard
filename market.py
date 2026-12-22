@@ -55,6 +55,9 @@ class Market:
 
 GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
               "088691", "COMEX gold", "https://www.cmegroup.com/markets/metals/precious/gold.volume.html", 1, 0, "22 Dec 2026", liquidations=True)
+SILVER = Market("silver", "Silver", "Silver price", "XAG", ("Binance", "OKX", "Bybit"), "XAG", "xyz:SILVER",
+                "https://app.hyperliquid.xyz/trade/xyz:SILVER", "084691", "COMEX silver",
+                "https://www.cmegroup.com/markets/metals/precious/silver.volume.html", 3, 1, "22 Dec 2026", liquidations=True)
 WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
              2, 1, "22 Dec 2026")

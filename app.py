@@ -239,8 +239,8 @@ def cot_table():
 
 # ---------------- page ----------------
 st.title("Positioning Dashboard")
-view = st.segmented_control("Market", ["Gold", "Crude oil", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
-PAGES = {"Gold": market.GOLD, "Crude oil": market.WTI}
+view = st.segmented_control("Market", ["Gold", "Silver", "Crude oil", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
+PAGES = {"Gold": market.GOLD, "Silver": market.SILVER, "Crude oil": market.WTI}
 if view in PAGES:
     market.render(PAGES[view], ca_key())
     st.stop()
