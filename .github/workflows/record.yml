@@ -1,6 +1,6 @@
 # Hyperliquid publishes no open interest history, so this saves one reading every 15 minutes.
-# Output: gold_oi.csv on the "data" branch (unix time, ounces, price).
-name: Record Hyperliquid gold
+# Output: gold_oi.csv and wti_oi.csv on the "data" branch (unix time, ounces or barrels, price).
+name: Record Hyperliquid
 on:
   schedule:
     - cron: "7,22,37,52 * * * *"
@@ -8,7 +8,7 @@ on:
 permissions:
   contents: write
 concurrency:
-  group: record-gold
+  group: record
 jobs:
   record:
     runs-on: ubuntu-latest
@@ -19,21 +19,19 @@ jobs:
           TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          row=$(curl -sSf --retry 3 --max-time 20 -H "Content-Type: application/json" \
-            -d '{"type":"metaAndAssetCtxs","dex":"xyz"}' https://api.hyperliquid.xyz/info |
-            jq -r '(.[0].universe | map(.name) | index("xyz:GOLD")) as $i | .[1][$i] | "\(now | floor),\(.openInterest),\(.markPx)"')
-          echo "$row"
-          [[ "$row" =~ ^[0-9]+,[0-9.]+,[0-9.]+$ ]]
+          all=$(curl -sSf --retry 3 --max-time 20 -H "Content-Type: application/json" \
+            -d '{"type":"metaAndAssetCtxs","dex":"xyz"}' https://api.hyperliquid.xyz/info)
           url="https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git"
-          if git ls-remote --exit-code --heads "$url" data > /dev/null; then
-            git clone -q --depth 1 --branch data "$url" d
-          else
-            git init -q -b data d
-            git -C d remote add origin "$url"
-            echo "t,oi,px" > d/gold_oi.csv
-          fi
+          git clone -q --depth 1 --branch data "$url" d
           cd d
-          echo "$row" >> gold_oi.csv
-          git add gold_oi.csv
-          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Gold reading"
+          for pair in gold=xyz:GOLD wti=xyz:CL; do
+            file="${pair%%=*}_oi.csv"
+            row=$(jq -r --arg coin "${pair#*=}" '(.[0].universe | map(.name) | index($coin)) as $i | .[1][$i] | "\(now | floor),\(.openInterest),\(.markPx)"' <<< "$all")
+            echo "$file $row"
+            [[ "$row" =~ ^[0-9]+,[0-9.]+,[0-9.]+$ ]]
+            [ -f "$file" ] || echo "t,oi,px" > "$file"
+            echo "$row" >> "$file"
+            git add "$file"
+          done
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -qm "Readings"
           git push -q origin data
