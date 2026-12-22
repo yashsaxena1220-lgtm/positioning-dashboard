@@ -30,12 +30,16 @@ def state():
 
 
 def get(path, token, **params):
-    s, seen = state(), []
+    """GET from the first Kotak server that answers. The path keeps its | and , as they are, as Kotak expects."""
+    s, seen, label = state(), [], path.split("/")[-1]
     for host in [s["host"]] if s["host"] else HOSTS:
         name = host.split("//")[1].split(".")[0]
         try:
-            r = requests.get(f"{host}/market-data/1.0/watchlist/{path}", params=params, timeout=10,
-                             headers={"Authorization": token, "Content-Type": "application/x-www-form-urlencoded"})
+            with requests.Session() as web:
+                req = web.prepare_request(requests.Request("GET", f"{host}/", params=params, headers={
+                    "Authorization": token, "Content-Type": "application/x-www-form-urlencoded"}))
+                req.url = req.url.replace(f"{host}/", f"{host}/{path}", 1)
+                r = web.send(req, timeout=10)
         except requests.RequestException as e:
             seen.append(f"{name}: {type(e).__name__}")
             continue
@@ -49,12 +53,44 @@ def get(path, token, **params):
             return body
         seen.append(f"{name}: {r.status_code}")
     s["host"] = None
-    raise KotakError(f"{path}: " + ", ".join(seen))
+    raise KotakError(f"{label}: " + ", ".join(seen))
+
+
+def number(row, *names):
+    """First of these fields that holds a number, or None."""
+    for n in names:
+        try:
+            return float(row[n])
+        except (KeyError, TypeError, ValueError):
+            pass
+    return None
+
+
+def keys(x):
+    return "/".join(sorted(map(str, x)))[:120] if isinstance(x, dict) else type(x).__name__
+
+
+def quote_oi(token, symbols):
+    """{token: open interest} from the quotes request, 50 instruments at a time. Also returns the reply's field names."""
+    out, shape = {}, ""
+    for kind in ("oi", "all"):
+        for i in range(0, len(symbols), 50):
+            body = get(f"script-details/1.0/quotes/neosymbol/{','.join(symbols[i:i + 50])}/{kind}", token)
+            rows = body if isinstance(body, list) else body.get("data") or body.get("message") or []
+            rows = rows if isinstance(rows, list) else []
+            shape = keys(rows[0]) if rows else keys(body)
+            for q in rows:
+                v = number(q, "open_int", "open_interest", "openInterest", "oi")
+                if v is not None:
+                    out[str(q.get("exchange_token") or q.get("instrument_token"))] = v
+        if any(out.values()):
+            break
+    return out, shape
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
 def expiry(token, today):
-    dates = get("expiries", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="option").get("expiries") or []
+    dates = get("market-data/1.0/watchlist/expiries", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="option").get("expiries") or []
     dates = sorted(d for d in dates if d >= today)
     if not dates:
         raise KotakError("no upcoming expiry returned")
@@ -67,7 +103,7 @@ def totals(token, day):
     seen = []
     for count in (500, 400, 300, 200, 150, 100, 80, 60, 40):
         try:
-            body = get("option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, expiry=day,
+            body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, expiry=day,
                        instrument_type="option", count=count)
         except KotakError as e:
             seen.append(f"{count}: {str(e)[-12:]}")
@@ -78,13 +114,27 @@ def totals(token, day):
             seen.append(f"{count}: empty, {'/'.join(sorted(map(str, d)))[:60]}")
             continue
 
-        def add(rows, field):
-            return sum(float((r.get("openInterest") or {}).get(field) or 0) for r in rows)
+        def add(rows, *names):
+            found = [v for r in rows if (v := number(r.get("openInterest") or r.get("oi") or {}, *names)) is not None]
+            return sum(found) if found else None
 
-        return {"call": add(calls, "current"), "put": add(puts, "current"), "call_chg": add(calls, "change"),
-                "put_chg": add(puts, "change"), "calls": len(calls), "puts": len(puts), "asked": count,
-                "symbol": info.get("unlSymbol"), "lot": info.get("mktLot"), "multiplier": info.get("multiplier"),
-                "t": time.time()}
+        out = {"calls": len(calls), "puts": len(puts), "symbol": info.get("unlSymbol"), "lot": info.get("mktLot"),
+               "t": time.time(), "call": add(calls, "current", "cur"), "put": add(puts, "current", "cur"),
+               "call_chg": add(calls, "change", "chg"), "put_chg": add(puts, "change", "chg")}
+        if out["call"] or out["put"]:
+            return out
+        # The chain lists MCX strikes without their open interest, so read it strike by strike.
+        names = [[str((r.get("instrument") or r.get("inst") or {}).get("neoSymbol") or "") for r in x] for x in (calls, puts)]
+        oi, shape = quote_oi(token, [n for x in names for n in x if n])
+        got = [[oi[n.split("|")[-1]] for n in x if n.split("|")[-1] in oi] for x in names]
+        if not sum(map(sum, got)):
+            raise KotakError(f"no open interest sent. Chain fields: {keys(calls[0].get('openInterest'))}. "
+                             f"Quote fields: {shape}. Strikes answered: {len(oi)}")
+        # yesterday's figures, if the chain has them, give the change
+        old = [add(calls, "previous", "prev"), add(puts, "previous", "prev")]
+        return out | {"call": sum(got[0]), "put": sum(got[1]), "calls": len(got[0]), "puts": len(got[1]),
+                      "call_chg": sum(got[0]) - old[0] if old[0] else None,
+                      "put_chg": sum(got[1]) - old[1] if old[1] else None}
     raise KotakError(f"option chain for {day}: " + "; ".join(seen))
 
 
@@ -127,9 +177,11 @@ def section():
         return
     if unlocked():
         with st.container(horizontal=True, gap="large"):
-            st.metric("Total call OI", f"{d['call']:,.0f}", f"{d['call_chg']:+,.0f} today", width="content")
-            st.metric("Total put OI", f"{d['put']:,.0f}", f"{d['put_chg']:+,.0f} today", width="content")
+            st.metric("Total call OI", f"{d['call']:,.0f}", None if d["call_chg"] is None else f"{d['call_chg']:+,.0f} today",
+                      width="content")
+            st.metric("Total put OI", f"{d['put']:,.0f}", None if d["put_chg"] is None else f"{d['put_chg']:+,.0f} today",
+                      width="content")
             st.metric("Put / call ratio", f"{d['put'] / d['call']:.2f}" if d["call"] else "n/a", width="content")
     st.caption(f"{d['symbol']} options, expiry {datetime.strptime(day, '%Y-%m-%d'):%d %b %Y}, {d['calls']} call and "
-               f"{d['puts']} put strikes added up (lot {d['lot']}, multiplier {d['multiplier']}). From Kotak Neo, "
+               f"{d['puts']} put strikes added up (lot {d['lot']}). From Kotak Neo, "
                f"read {datetime.fromtimestamp(d['t'], IST):%H:%M:%S} IST, refreshes every minute.")
