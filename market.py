@@ -10,6 +10,8 @@ import plotly.graph_objects as go
 import requests
 import streamlit as st
 
+import mcx
+
 IST = timezone(timedelta(hours=5, minutes=30))
 CA = "https://api.coinalyze.net/v1"
 HL = "https://api.hyperliquid.xyz/info"
@@ -51,6 +53,7 @@ class Market:
     tag_decimals: int  # in price axis labels
     since: str       # first saved Hyperliquid reading
     liquidations: bool = False  # show the liquidations table
+    mcx_options: bool = False  # show MCX option totals
 
 
 GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
@@ -60,7 +63,7 @@ SILVER = Market("silver", "Silver", "Silver price", "XAG", ("Binance", "OKX", "B
                 "https://www.cmegroup.com/markets/metals/precious/silver.volume.html", 3, 1, "22 Dec 2026", liquidations=True)
 WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
-             2, 1, "22 Dec 2026")
+             2, 1, "22 Dec 2026", mcx_options=True)
 
 
 # ---------------- data ----------------
@@ -547,6 +550,8 @@ def render(mkt, key):
     else:
         st.error("Add COINALYZE_API_KEY in Streamlit secrets to load exchange data.")
     section_hl(mkt)
+    if mkt.mcx_options:
+        mcx.section()
     if key:
         st.fragment(ls, run_every=300)()
     section_cme(mkt)
