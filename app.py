@@ -4,7 +4,7 @@ Positioning Dashboard: Gold, Silver, WTI, Brent, BTC, ETH
 1. Crypto (BTC, ETH): Binance, Bybit perps via Coinalyze.
    Long/short, open interest, funding rate: now + 4h / 24h / 7d.
 2. CME official (COMEX gold, silver; NYMEX WTI): CFTC Commitments of Traders.
-   CME publishes no live long/short and no funding rate; positions are weekly.
+   CME publishes no live long/short and no funding rate; positions come out twice a week.
 3. Live proxy for metals and oil: Binance perps (gold, silver, WTI, Brent), same windows as crypto.
 
 Needs COINALYZE_API_KEY in Streamlit secrets.
@@ -14,6 +14,8 @@ from datetime import datetime, timedelta, timezone
 
 import requests
 import streamlit as st
+
+import gold
 
 IST = timezone(timedelta(hours=5, minutes=30))
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -42,9 +44,9 @@ st.set_page_config(page_title="Positioning Dashboard", layout="wide")
 
 
 # ---------------- data ----------------
-def ca_key():
+def ca_key(name="COINALYZE_API_KEY"):
     try:
-        return st.secrets.get("COINALYZE_API_KEY")
+        return st.secrets.get(name)
     except Exception:
         return None
 
@@ -101,7 +103,7 @@ def history(key, symbols):
 def cot(code):
     rows = requests.get("https://publicreporting.cftc.gov/resource/72hh-3qpy.json",
                         params={"cftc_contract_market_code": code,
-                                "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": 8},
+                                "$order": "report_date_as_yyyy_mm_dd DESC", "$limit": 20},
                         headers=UA, timeout=15).json()
     out = []
     for r in rows:
@@ -216,7 +218,9 @@ def cot_table():
     for asset, (code, venue) in COT.items():
         try:
             r = cot(code)
-            cur, prev, month = r[0], r[1], r[min(4, len(r) - 1)]
+            cur, prev = r[0], r[1]
+            cutoff = f"{datetime.fromisoformat(cur['date']) - timedelta(days=28):%Y-%m-%d}"
+            month = next((x for x in r if x["date"] <= cutoff), r[-1])
             cells = [f"{cur['ls']:.2f}", lean(cur["ls"]),
                      f"<span style='color:{GREEN};font-weight:700'>{cur['long'] / (cur['long'] + cur['short']) * 100:.1f}%</span> / "
                      f"<span style='color:{RED};font-weight:700'>{cur['short'] / (cur['long'] + cur['short']) * 100:.1f}%</span>",
@@ -235,6 +239,10 @@ def cot_table():
 
 # ---------------- page ----------------
 st.title("Positioning Dashboard")
+view = st.segmented_control("Market", ["Gold", "Other markets"], default="Gold", label_visibility="collapsed") or "Gold"
+if view == "Gold":
+    gold.render(ca_key(), ca_key("COINGLASS_API_KEY"))
+    st.stop()
 
 
 @st.fragment(run_every=300)
@@ -282,5 +290,5 @@ st.subheader("3. CME official: gold, silver (COMEX), WTI (NYMEX)")
 st.markdown(cot_table(), unsafe_allow_html=True)
 st.caption("Source: CFTC Commitments of Traders, managed money (funds), futures only. CME does not publish a live "
            "long/short ratio, publishes open interest once a day, and has no funding rate (futures expire instead). "
-           "Positions come out weekly, so 4h and 24h figures do not exist for CME.")
+           "Positions come out twice a week, so 4h and 24h figures do not exist for CME.")
 st.caption("Not investment advice.")
