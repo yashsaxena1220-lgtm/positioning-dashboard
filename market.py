@@ -50,10 +50,11 @@ class Market:
     decimals: int    # in prices
     tag_decimals: int  # in price axis labels
     since: str       # first saved Hyperliquid reading
+    liquidations: bool = False  # show the liquidations table
 
 
 GOLD = Market("gold", "Gold", "Gold price", "XAU", ("Binance", "OKX", "Bybit"), "XAU", "xyz:GOLD", "https://app.hyperliquid.xyz/trade/xyz:GOLD",
-              "088691", "COMEX gold", "https://www.cmegroup.com/markets/metals/precious/gold.volume.html", 1, 0, "22 Dec 2026")
+              "088691", "COMEX gold", "https://www.cmegroup.com/markets/metals/precious/gold.volume.html", 1, 0, "22 Dec 2026", liquidations=True)
 WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
              2, 1, "22 Dec 2026")
@@ -382,6 +383,33 @@ def section_oi(mkt, key):
                "open interest per period. Drag across the chart to zoom, double-click to reset.")
 
 
+def section_liquidations(mkt, key):
+    """Positions the exchanges force-closed, in USD, over the last 1, 4, 12 and 24 hours."""
+    mk = markets(key, mkt.base)
+    data = ca_history(key, "/liquidation-history", tuple(sorted(mk)), "5min", DAY, True)
+    rows = pd.DataFrame([(p["t"], p["l"], p["s"], mk[s][0]) for s, h in data.items() for p in h],
+                        columns=["t", "Long", "Short", "Exchange"])
+    st.subheader(f"{mkt.title} total liquidations")
+    if rows.empty:
+        st.info("No liquidation data returned.")
+        return
+    green, red, edge = ("#0aac23", "#eb6263", "#3a3a3a") if dark() else ("#008a17", "#dc3c3d", "#dcdcdc")
+
+    def card(hours):
+        x = rows[rows["t"] >= time.time() - hours * 3600]
+        items = ((f"<b>{hours}h total</b>", x["Long"].sum() + x["Short"].sum(), "inherit"),
+                 ("Long", x["Long"].sum(), green), ("Short", x["Short"].sum(), red))
+        return f"<div style='border:1px solid {edge};border-radius:8px;padding:14px 20px'>" + "".join(
+            f"<div style='display:flex;justify-content:space-between;font-size:1.15rem;line-height:1.9'>"
+            f"<span>{name}</span><span style='color:{c};font-weight:600'>{usd(v)}</span></div>" for name, v, c in items) + "</div>"
+
+    st.html("<div style='display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px'>"
+            + "".join(card(h) for h in (1, 4, 12, 24)) + "</div>")
+    names = [n.replace("Huobi", "HTX") for n in sorted(set(rows["Exchange"]))]
+    st.caption(f"Positions force-closed by the exchange, in USD. {', '.join(names)}, via Coinalyze. "
+               "Long = buyers closed out by a falling price. Short = sellers closed out by a rising price.")
+
+
 @st.fragment(run_every=10)
 def section_hl(mkt):
     st.header("Hyperliquid, live")
@@ -481,6 +509,11 @@ def render(mkt, key):
             section_oi(mkt, key)
         except Exception as e:
             st.warning(f"Open interest unavailable: {e}")
+        if mkt.liquidations:
+            try:
+                section_liquidations(mkt, key)
+            except Exception as e:
+                st.warning(f"Liquidations unavailable: {e}")
 
     def ls():
         try:
