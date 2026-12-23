@@ -563,6 +563,7 @@ def render(mkt, key):
             st.error("Add COINALYZE_API_KEY in Streamlit secrets to load exchange data.")
     with hl.container():
         section_hl(mkt, key)
+    mcx.recorder()  # on every page, so the MCX graph keeps filling
     if mkt.mcx_options:
         with options.container():
             mcx.section()

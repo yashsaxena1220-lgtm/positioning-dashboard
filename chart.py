@@ -20,7 +20,7 @@ button:hover { background: #8882; }
 """
 JS = r"""
 const LIB = "https://cdn.jsdelivr.net/npm/echarts@5.6.0/dist/echarts.esm.min.js";
-const short = v => { const a = Math.abs(v);
+const brief = v => { const a = Math.abs(v);
   for (const [u, d] of [["B", 1e9], ["M", 1e6], ["K", 1e3]]) if (a >= d) return (v / d).toFixed(a < 10 * d ? 2 : 1) + u;
   return v.toFixed(a < 10 ? 2 : 0); };
 const MON = ["Jan","Feb","Mar","Apr","May","Jun","Jul","Aug","Sep","Oct","Nov","Dec"];
@@ -29,9 +29,10 @@ const ist = t => { const d = new Date((+t + 19800) * 1000);
   return { day: d.getUTCDate() + " " + MON[d.getUTCMonth()], year: d.getUTCFullYear(), time: two(d.getUTCHours()) + ":" + two(d.getUTCMinutes()) }; };
 
 function options(d, c) {
+  const short = d.whole ? v => Math.round(v).toLocaleString("en-US") : brief;
   const money = (v, sign) => (sign ? (v < 0 ? "-" : "+") : "") + d.pre + short(sign ? Math.abs(v) : v) + d.post;
-  const price = v => "$" + v.toLocaleString("en-US", { minimumFractionDigits: d.decimals, maximumFractionDigits: d.decimals });
-  const tick = v => "$" + v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const price = v => d.cur + v.toLocaleString("en-US", { minimumFractionDigits: d.decimals, maximumFractionDigits: d.decimals });
+  const tick = v => d.cur + v.toLocaleString("en-US", { maximumFractionDigits: 2 });
   const lastOi = d.oi[d.oi.length - 1], lastPx = d.px[d.px.length - 1];
   const tag = (y, text, color, position) => ({ silent: true, symbol: "none", animation: false, data: [{ yAxis: y }],
     lineStyle: { color, type: "dotted", opacity: .55, width: 1 },
@@ -60,10 +61,10 @@ function options(d, c) {
         selectedDataBackground: { lineStyle: { color: c.up }, areaStyle: { opacity: 0 } } }],
     xAxis: [xAxis(0, false), xAxis(1, true)],
     yAxis: [
-      axis({ gridIndex: 0, position: "right", splitNumber: 5, splitLine: { show: true, lineStyle: { color: c.grid } },
+      axis({ gridIndex: 0, position: "right", splitNumber: 5, minInterval: d.whole ? 1 : 0, splitLine: { show: true, lineStyle: { color: c.grid } },
              axisLabel: { color: c.faint, fontSize: 13, formatter: v => d.pre + short(v) } }),
       axis({ gridIndex: 0, position: "left", splitNumber: 5, axisLabel: { color: c.faint, fontSize: 13, formatter: tick } }),
-      axis({ gridIndex: 1, position: "right", scale: false, splitNumber: 2, axisLabel: { color: c.faint, fontSize: 12, formatter: v => v ? short(v) : "0" } })],
+      axis({ gridIndex: 1, position: "right", scale: false, splitNumber: 2, minInterval: d.whole ? 1 : 0, axisLabel: { color: c.faint, fontSize: 12, formatter: v => v ? short(v) : "0" } })],
     series: [
       { name: "oi", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.oi, showSymbol: false, lineStyle: { color: c.up, width: 2 }, itemStyle: { color: c.up },
         areaStyle: { origin: "start", color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: c.fill }, { offset: 1, color: c.fade }] } },
@@ -116,8 +117,9 @@ export default function (component) {
 mount = st.components.v2.component("oi_price_chart", html=HTML, css=CSS, js=JS)
 
 
-def show(df, name, decimals, pre, post, view, dark):
-    """df columns: t (unix seconds), OI, Price, Change. The zoom is kept while `view` stays the same."""
+def show(df, name, decimals, pre, post, view, dark, cur="$", whole=False):
+    """df columns: t (unix seconds), OI, Price, Change. The zoom is kept while `view` stays the same.
+    cur is the price currency; whole shows open interest in full, not as K or M."""
     colors = (dict(ink="#efefef", faint="#9c9c9c", grid="#303030", bg="#191919", up="#0aac23", down="#eb6263", price="#d5d5d5",
                    fill="rgba(10,172,35,.45)", fade="rgba(10,172,35,.04)") if dark else
               dict(ink="#191919", faint="#666666", grid="#e2e2e2", bg="#ffffff", up="#008a17", down="#dc3c3d", price="#444444",
@@ -126,4 +128,4 @@ def show(df, name, decimals, pre, post, view, dark):
     mount(key=f"chart_{view}", height="content", data={
         "id": view, "t": t, "oi": [float(f"{v:.8g}") for v in df["OI"]], "px": [float(f"{v:.8g}") for v in df["Price"]],
         "chg": [None if v != v else float(f"{v:.6g}") for v in df["Change"]], "name": name, "decimals": decimals,
-        "pre": pre, "post": post, "daily": len(t) > 1 and t[-1] - t[-2] >= 86400, "colors": colors})
+        "pre": pre, "post": post, "cur": cur, "whole": whole, "daily": len(t) > 1 and t[-1] - t[-2] >= 86400, "colors": colors})
