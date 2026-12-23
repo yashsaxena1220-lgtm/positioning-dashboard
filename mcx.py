@@ -150,14 +150,26 @@ def contracts(token):
     body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="fut")
     d = body.get("data") or body
     out = {}
-    for x in d.get("fut") or []:
-        i = x.get("inst") or x.get("instrument") or {}
-        name = str(i.get("neoSymbol") or "")
-        if "|" in name:
-            out[name.split("|")[-1]] = (str(i.get("symbol") or name), str(i.get("expiryDt") or ""),
-                                        number(x.get("oi") or x.get("openInterest") or {}, "prev", "previous") or None)
+
+    def walk(x, prev=None):  # Kotak's field names differ from its documentation, so look for any futures entry
+        if isinstance(x, list):
+            for y in x:
+                walk(y, prev)
+        elif isinstance(x, dict):
+            prev = number(x.get("oi") if isinstance(x.get("oi"), dict) else x.get("openInterest") if isinstance(
+                x.get("openInterest"), dict) else {}, "prev", "previous") or prev
+            name = next((str(v) for k, v in x.items() if k.lower().replace("_", "") == "neosymbol" and "|" in str(v)), "")
+            if name:
+                out[name.split("|")[-1]] = (str(x.get("symbol") or ""), str(x.get("expiryDt") or x.get("expiry") or ""), prev)
+            for y in x.values():
+                walk(y, prev)
+
+    found = {k: d.get(k) for k in ("fut", "future", "future_contracts") if d.get(k)}
+    walk(list(found.values()))
     if not out:
-        raise KotakError(f"no futures returned, fields: {keys(d)}")
+        first = {k: v[0] if isinstance(v, list) else v for k, v in found.items()}
+        inner = [f"{k}.{a}={keys(b)}" for k, v in first.items() if isinstance(v, dict) for a, b in v.items()]
+        raise KotakError(f"no futures returned, fields: {keys(d)}; {'; '.join(inner)[:400] or first.keys()}")
     return out
 
 
@@ -171,7 +183,7 @@ def futures(token):
         m = months.get(str(q.get("exchange_token") or q.get("instrument_token")))
         price, oi = number(q, "ltp"), number(q, "open_int", "open_interest", "openInterest", "oi")
         if m and price and oi is not None:
-            out.append({"symbol": m[0], "expiry": m[1], "price": price, "pct": number(q, "per_change"), "oi": oi, "prev": m[2],
+            out.append({"symbol": m[0] or str(q.get("display_symbol") or "CRUDEOIL future"), "expiry": m[1], "price": price, "pct": number(q, "per_change"), "oi": oi, "prev": m[2],
                         "volume": number(q, "last_volume", "volume") or 0, "traded": number(q, "lstup_time") or 0})
     if not out:
         raise KotakError(f"no futures prices sent, fields: {keys(rows_of(body)[0]) if rows_of(body) else keys(body)}")
