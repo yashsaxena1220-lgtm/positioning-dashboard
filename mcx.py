@@ -1,6 +1,7 @@
-"""MCX crude oil: live futures price and open interest, and option totals, from the Kotak Neo API, behind a PIN."""
+"""MCX gold, silver and crude oil: live futures price and open interest, and crude option totals, from Kotak, behind a PIN."""
 import hmac
 import json
+import math
 import os
 import re
 import tempfile
@@ -17,7 +18,9 @@ import chart
 IST = timezone(timedelta(hours=5, minutes=30))
 # The account's own server is only known after a full login, which is not used here, so each is tried once.
 HOSTS = [f"https://{h}.kotaksecurities.com" for h in ("mis", "cis", "e21", "e22", "e41", "e43")]
-UNDERLYING = "CRUDEOIL"
+UNDERLYING = "CRUDEOIL"  # for the option totals
+FUTURES = {"GOLD": ("gold", "10 grams", "1 kg"), "SILVER": ("silver", "kg", "30 kg"),  # name, price is per, one lot is
+           "CRUDEOIL": ("crude oil", "barrel", "100 barrels")}
 TRIES, LOCK = 8, 600  # wrong PINs allowed, seconds locked after that
 KEEP = 10 * 86400  # seconds of futures readings kept for the graph
 SAVED = os.path.join(tempfile.gettempdir(), "mcx_futures.json")  # on the app's own server, not public
@@ -159,9 +162,9 @@ def expiry_of(symbol, given):
     return given or (f"{m[1]} {m[2].title()} 20{m[3]}" if m else "")
 
 
-def read_contracts(token):
-    """({exchange token: (symbol, expiry, yesterday's open interest in lots or None)}, barrels in a lot)."""
-    body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="fut")
+def read_contracts(token, name):
+    """({exchange token: (symbol, expiry, yesterday's open interest in lots or None)}, possible units in a lot)."""
+    body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=name, instrument_type="fut")
     d = body.get("data") or body
     out = {}
 
@@ -185,75 +188,97 @@ def read_contracts(token):
         inner = [f"{k}.{a}={keys(b)}" for k, v in first.items() if isinstance(v, dict) for a, b in v.items()]
         raise KotakError(f"no futures returned, fields: {keys(d)}; {'; '.join(inner)[:400] or first.keys()}")
     return ({k: (a, expiry_of(a, b), p) for k, (a, b, p) in out.items()},
-            number(d.get("common_data") or {}, "mktLot") or 100)
+            [number(d.get("common_data") or {}, k) or 1 for k in ("mktLot", "multiplier")])
 
 
-def read_futures(token, months, lot):
-    """One row per month with live price, volume and open interest in lots, most traded first."""
-    body = get(f"script-details/1.0/quotes/neosymbol/{','.join('mcx_fo|' + t for t in months)}/all", token)
-    out = []
-    for q in rows_of(body):
-        key = str(q.get("exchange_token") or q.get("instrument_token"))
-        price, oi = number(q, "ltp"), number(q, "open_int", "open_interest", "openInterest", "oi")
-        if key in months and price and oi is not None:
-            name, expires, prev = months[key]
-            out.append({"key": key, "symbol": name or str(q.get("display_symbol") or "CRUDEOIL future"), "expiry": expires,
-                        "price": price, "pct": number(q, "per_change"), "oi": oi, "prev": prev,
-                        "volume": number(q, "last_volume", "volume") or 0, "traded": number(q, "lstup_time") or 0})
-    if not out:
-        raise KotakError(f"no futures prices sent, fields: {keys(rows_of(body)[0]) if rows_of(body) else keys(body)}")
-    # These quotes come in barrels, while yesterday's open interest comes in lots, so bring both to lots.
-    if all(x["oi"] % lot == 0 and x["volume"] % lot == 0 for x in out):
-        for x in out:
-            x["oi"], x["volume"] = x["oi"] / lot, x["volume"] / lot
-    return sorted(out, key=lambda x: -x["volume"]), time.time()
-
-
-@st.cache_data(ttl=1800, show_spinner=False)
-def contracts(token):
-    return read_contracts(token)
-
-
-@st.cache_data(ttl=9, show_spinner=False)
-def futures(token):
-    return read_futures(token, *contracts(token))
+def units_per_lot(rows, sizes):
+    """Kotak sends today's open interest in units but yesterday's in lots. Comparing the two tells which lot size applies."""
+    a, b = sizes
+    now, before = (sum(x[k] for x in rows if x["prev"]) for k in ("oi", "prev"))
+    if now and before:
+        return min({1, a, b, a * b}, key=lambda u: abs(math.log(now / before / u)))
+    return a if all(x["oi"] % a == 0 and x["volume"] % a == 0 for x in rows) else 1
 
 
 class Recorder:
-    """Kotak has no MCX history, so keep one reading a minute per contract while the app is awake."""
+    """Reads every future in one request each 10 seconds. Kotak has no MCX history, so minutes are kept here for the graph."""
 
     def __init__(self, token):
-        self.lock, self.data = threading.Lock(), {}
+        self.token, self.lock, self.polling = token, threading.Lock(), threading.Lock()
+        self.data, self.latest, self.problem, self.known, self.saved = {}, {}, {}, {}, 0
         try:
-            with open(SAVED) as f:
-                self.data = {k: {int(t): v for t, v in x.items()} for k, x in json.load(f).items()}
-        except (OSError, ValueError, AttributeError):
+            with open(SAVED) as f:  # {contract: {minute: [open, high, low, close, open interest]}}
+                self.data = {k: {int(t): v if len(v) == 5 else [v[0]] * 4 + [v[1]] for t, v in x.items()}
+                             for k, x in json.load(f).items()}
+        except (OSError, ValueError, AttributeError, TypeError, IndexError):
             pass
-        threading.Thread(target=self.run, args=(token,), daemon=True).start()
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def poll(self):
+        """True while the market is trading."""
+        with self.polling:
+            for name in FUTURES:
+                if time.time() > self.known.get(name, (0,))[0]:
+                    try:
+                        self.known[name] = (time.time() + 1800, *read_contracts(self.token, name))
+                    except KotakError as e:
+                        self.problem[name] = str(e)
+                        self.known[name] = (time.time() + 60, *self.known.get(name, (0, {}, [1, 1]))[1:])
+            wanted = [t for _, months, _ in self.known.values() for t in months]
+            if not wanted:
+                return False
+            body = get(f"script-details/1.0/quotes/neosymbol/{','.join('mcx_fo|' + t for t in wanted)}/all", self.token)
+            quotes, read, trading = {str(q.get("exchange_token") or q.get("instrument_token")): q for q in rows_of(body)}, time.time(), False
+            for name, (_, months, sizes) in self.known.items():
+                rows = []
+                for key, (symbol, expires, prev) in months.items():
+                    q = quotes.get(key) or {}
+                    price, oi = number(q, "ltp"), number(q, "open_int", "open_interest", "openInterest", "oi")
+                    if price and oi is not None:
+                        rows.append({"key": key, "symbol": symbol or str(q.get("display_symbol") or f"{name} future"), "expiry": expires,
+                                     "price": price, "pct": number(q, "per_change"), "oi": oi, "prev": prev,
+                                     "volume": number(q, "last_volume", "volume") or 0, "traded": number(q, "lstup_time") or 0})
+                if not rows:
+                    if months:
+                        self.problem[name] = f"no futures prices sent, fields: {keys(next(iter(quotes.values()), body))}"
+                    continue
+                unit = units_per_lot(rows, sizes)
+                for x in rows:
+                    x["oi"], x["volume"] = x["oi"] / unit, x["volume"] / unit
+                rows.sort(key=lambda x: -x["volume"])
+                self.latest[name] = (rows, read, unit)
+                if read - max(x["traded"] for x in rows) < 900:  # nothing is recorded while the market is shut
+                    trading = True
+                    self.add(rows[:2], read)
+            return trading
 
     def add(self, rows, read):
-        """The minute's latest reading wins. Nothing is added while the market is shut."""
-        if read - max(x["traded"] for x in rows) > 900:
-            return False
+        minute = int(read // 60 * 60)
         with self.lock:
             for x in rows:
-                self.data.setdefault(x["key"], {})[int(read // 60 * 60)] = [x["price"], x["oi"]]
-        return True
+                p, bars = x["price"], self.data.setdefault(x["key"], {})
+                o, h, l = bars[minute][:3] if minute in bars else (p, p, p)
+                bars[minute] = [o, max(h, p), min(l, p), p, x["oi"]]
 
-    def run(self, token):
-        known, since = None, 0
+    def run(self):
         while True:
-            wait = 30
             try:
-                if time.time() - since > 1800:
-                    known, since = read_contracts(token), time.time()
-                if self.add(*read_futures(token, *known)):
+                wait = 10 if self.poll() else 120
+                if time.time() - self.saved > 60:
                     self.save()
-                else:
-                    wait = 120
-            except Exception:
-                wait = 60  # Kotak unreachable: try again, the page shows the reason
+            except Exception as e:
+                wait = 30  # Kotak unreachable: try again
+                for name in FUTURES:
+                    self.problem[name] = str(e) if isinstance(e, KotakError) else type(e).__name__
             time.sleep(wait)
+
+    def current(self, name):
+        """(rows with the most traded month first, time read, units in a lot)."""
+        if name not in self.latest:
+            self.poll()
+        if name not in self.latest or time.time() - self.latest[name][1] > 300:  # shut markets are still read every 2 minutes
+            raise KotakError(self.problem.get(name, "no data yet"))
+        return self.latest[name]
 
     def save(self):
         with self.lock:
@@ -263,14 +288,22 @@ class Recorder:
         with open(SAVED + ".new", "w") as f:
             f.write(text)
         os.replace(SAVED + ".new", SAVED)
+        self.saved = time.time()
+
+    def first(self, key):
+        with self.lock:
+            return min(self.data.get(key) or [0])
 
     def bars(self, key, seconds):
         with self.lock:
             x = sorted(self.data.get(key, {}).items())
-        last = {t // seconds * seconds: v for t, v in x}  # closing reading of each bar
-        df = pd.DataFrame([(t, *v) for t, v in last.items()], columns=["t", "Price", "OI"])
+        out = {}
+        for t, (o, h, l, c, oi) in x:
+            b = out.setdefault(t // seconds * seconds, [o, h, l, c, oi])
+            b[1:] = [max(b[1], h), min(b[2], l), c, oi]
+        df = pd.DataFrame([(t, *v) for t, v in out.items()], columns=["t", "Open", "High", "Low", "Price", "OI"])
         df["Change"] = df["OI"].diff()
-        return df
+        return df.tail(1000).reset_index(drop=True)
 
 
 @st.cache_resource(show_spinner=False)
@@ -329,7 +362,9 @@ def meaning(price, oi):
 
 
 def show_graph(top):
-    bar = st.segmented_control("Graph period", list(BARS), default="1m", key="mcx_bar", width="content") or "1m"
+    with st.container(horizontal=True, gap="large"):
+        bar = st.segmented_control("Graph period", list(BARS), default="1m", key="mcx_bar", width="content") or "1m"
+        candles = st.segmented_control("Price as", ["Line", "Candles"], default="Line", key="mcx_kind", width="content") == "Candles"
     df = recorder().bars(top["key"], BARS[bar])
     if len(df) < 2:
         st.info("The graph starts from now, because Kotak has no past MCX open interest. It needs two readings: "
@@ -340,11 +375,13 @@ def show_graph(top):
         dark = st.context.theme.type == "dark"
     except Exception:
         dark = False
-    chart.show(df, "MCX price", 0, "", " lots", f"mcx_{top['key']}_{bar}", dark, cur="₹", whole=True)
+    chart.show(df, "MCX price", 0, "", " lots", f"mcx_{top['key']}_{bar}", dark, cur="₹", whole=True, candles=candles)
     st.markdown(f"**{meaning(b['Price'] - a['Price'], b['OI'] - a['OI'])}** Over this graph: price "
                 f"{(b['Price'] / a['Price'] - 1) * 100:+.2f}%, OI {b['OI'] - a['OI']:+,.0f} lots, since "
                 f"{datetime.fromtimestamp(a['t'], IST):%d %b %H:%M}.")
-    st.caption("Green area = open interest, right axis. Line = price, left axis. Bars = change in open interest per period. "
+    look = ("Blue line = open interest, right axis. Candles = price, left axis, built from a reading every 10 seconds, so very "
+            "quick spikes can be missed." if candles else "Green area = open interest, right axis. Line = price, left axis.")
+    st.caption(look + " Bars = change in open interest per period. "
                "Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click. The sentence above is the usual textbook "
                "reading of price and OI, not advice.")
 
@@ -375,23 +412,27 @@ def show_options(d):
 
 
 @st.fragment(run_every=10)
-def section():
-    token = secret("KOTAK_TOKEN")
-    if not token or not secret("MCX_PIN"):
+def section(name, options=False):
+    token, rec = secret("KOTAK_TOKEN"), recorder()
+    if not rec:
         return  # not set up: show nothing
-    st.header("MCX crude oil futures, live")
-    fut, problem = attempt(lambda: futures(token))
+    title, per, lot = FUTURES[name]
+    st.header(f"MCX {title} futures, live")
+    fut, problem = attempt(lambda: rec.current(name))
     is_open = unlocked()
     if problem:
         st.warning(problem)
     else:
-        rows, read = fut
-        recorder().add(rows, read)
+        rows, read, unit = fut
         if is_open:
             show_futures(rows)
-        st.caption(f"{len(rows)} contract months, most traded today first: {rows[0]['symbol']}. Price in rupees per barrel, open "
-                   f"interest and volume in lots of 100 barrels, from Kotak. Last trade {clock(rows[0]['traded']) if rows[0]['traded'] else 'n/a'}, "
-                   f"read {clock(read)} IST, refreshes every 10 seconds while MCX is open.")
+        start_at = rec.first(rows[0]["key"])
+        st.caption(f"{len(rows)} contract months, most traded today first: {rows[0]['symbol']}. Price in rupees per {per}, open "
+                   f"interest and volume in lots of {lot}, from Kotak (its figures divided by {unit:g}). Last trade "
+                   f"{clock(rows[0]['traded']) if rows[0]['traded'] else 'n/a'}, read {clock(read)} IST, refreshes every 10 seconds "
+                   f"while MCX is open. Graph history: {f'since {datetime.fromtimestamp(start_at, IST):%d %b %H:%M}' if start_at else 'none yet'}.")
+    if not options:
+        return
     st.header("MCX crude oil options")
     opt, problem = attempt(lambda: (day := expiry(token, f"{datetime.now(IST):%Y-%m-%d}"), totals(token, day)))
     if problem:

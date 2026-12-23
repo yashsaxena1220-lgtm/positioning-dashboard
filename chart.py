@@ -33,6 +33,7 @@ function options(d, c) {
   const money = (v, sign) => (sign ? (v < 0 ? "-" : "+") : "") + d.pre + short(sign ? Math.abs(v) : v) + d.post;
   const price = v => d.cur + v.toLocaleString("en-US", { minimumFractionDigits: d.decimals, maximumFractionDigits: d.decimals });
   const tick = v => d.cur + v.toLocaleString("en-US", { maximumFractionDigits: 2 });
+  const oiInk = d.ohlc ? c.oi : c.up;  // candles are green and red, so open interest turns blue
   const lastOi = d.oi[d.oi.length - 1], lastPx = d.px[d.px.length - 1];
   const tag = (y, text, color, position) => ({ silent: true, symbol: "none", animation: false, data: [{ yAxis: y }],
     lineStyle: { color, type: "dotted", opacity: .55, width: 1 },
@@ -49,10 +50,11 @@ function options(d, c) {
     grid: [{ left: 78, right: 82, top: 22, height: 372 }, { left: 78, right: 82, top: 420, height: 78 }],
     axisPointer: { link: [{ xAxisIndex: "all" }], lineStyle: { color: c.faint, type: "dashed" } },
     tooltip: { trigger: "axis", confine: true, backgroundColor: c.bg, borderColor: c.grid, textStyle: { color: c.ink, fontSize: 14 },
-      formatter: ps => { const i = ps[0].dataIndex, x = ist(d.t[i]), v = d.chg[i];
+      formatter: ps => { const i = ps[0].dataIndex, x = ist(d.t[i]), v = d.chg[i], k = d.ohlc && d.ohlc[i];
         const row = (dot, name, val) => `<div style="display:flex;gap:18px;justify-content:space-between"><span><span style="color:${dot}">&#9679;</span> ${name}</span><b>${val}</b></div>`;
-        return `<div style="margin-bottom:4px">${x.day} ${x.year}${d.daily ? "" : ", " + x.time}</div>` + row(c.up, "Open interest", money(d.oi[i])) +
-          row(c.price, d.name, price(d.px[i])) + (v == null ? "" : row(v < 0 ? c.down : c.up, "OI change", money(v, true))); } },
+        return `<div style="margin-bottom:4px">${x.day} ${x.year}${d.daily ? "" : ", " + x.time}</div>` + row(oiInk, "Open interest", money(d.oi[i])) +
+          (k ? row(k[1] < k[0] ? c.down : c.up, "Open", price(k[0])) + row("transparent", "High", price(k[3])) +
+               row("transparent", "Low", price(k[2])) + row("transparent", "Close", price(k[1])) : row(c.price, d.name, price(d.px[i]))) + (v == null ? "" : row(v < 0 ? c.down : c.up, "OI change", money(v, true))); } },
     dataZoom: [
       { type: "inside", xAxisIndex: [0, 1], zoomOnMouseWheel: true, moveOnMouseMove: true, preventDefaultMouseMove: false, minValueSpan: 12 },
       { type: "slider", xAxisIndex: [0, 1], bottom: 6, height: 34, left: 78, right: 82, minValueSpan: 12, brushSelect: false, showDetail: false,
@@ -66,11 +68,12 @@ function options(d, c) {
       axis({ gridIndex: 0, position: "left", splitNumber: 5, axisLabel: { color: c.faint, fontSize: 13, formatter: tick } }),
       axis({ gridIndex: 1, position: "right", scale: false, splitNumber: 2, minInterval: d.whole ? 1 : 0, axisLabel: { color: c.faint, fontSize: 12, formatter: v => v ? short(v) : "0" } })],
     series: [
-      { name: "oi", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.oi, showSymbol: false, lineStyle: { color: c.up, width: 2 }, itemStyle: { color: c.up },
-        areaStyle: { origin: "start", color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: c.fill }, { offset: 1, color: c.fade }] } },
-        markLine: tag(lastOi, money(lastOi), c.up, "end") },
-      { name: "px", type: "line", xAxisIndex: 0, yAxisIndex: 1, data: d.px, showSymbol: false, lineStyle: { color: c.price, width: 1.6 }, itemStyle: { color: c.price },
-        markLine: tag(lastPx, price(lastPx), c.price, "start") },
+      { name: "oi", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.oi, showSymbol: false, lineStyle: { color: oiInk, width: 2 }, itemStyle: { color: oiInk },
+        areaStyle: d.ohlc ? undefined : { origin: "start", color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: c.fill }, { offset: 1, color: c.fade }] } },
+        markLine: tag(lastOi, money(lastOi), oiInk, "end") },
+      Object.assign({ name: "px", xAxisIndex: 0, yAxisIndex: 1, markLine: tag(lastPx, price(lastPx), c.price, "start") }, d.ohlc ?
+        { type: "candlestick", data: d.ohlc, barMaxWidth: 16, itemStyle: { color: c.up, color0: c.down, borderColor: c.up, borderColor0: c.down } } :
+        { type: "line", data: d.px, showSymbol: false, lineStyle: { color: c.price, width: 1.6 }, itemStyle: { color: c.price } }),
       { name: "chg", type: "bar", xAxisIndex: 1, yAxisIndex: 2, large: false, barMinWidth: 1, data: d.chg.map(v => ({ value: v, itemStyle: { color: v < 0 ? c.down : c.up } })) }]
   };
 }
@@ -79,7 +82,7 @@ export default function (component) {
   const { data, parentElement: root } = component;
   const box = root.querySelector(".plot"), c = data.colors;
   root.querySelector(".bar").style.color = c.ink;
-  root.querySelector(".oi").style.color = c.up;
+  root.querySelector(".oi").style.color = data.ohlc ? c.oi : c.up;
   root.querySelector(".px").style.color = c.price;
   root.querySelector(".keys b").textContent = data.name;
   box._data = data;
@@ -117,15 +120,17 @@ export default function (component) {
 mount = st.components.v2.component("oi_price_chart", html=HTML, css=CSS, js=JS)
 
 
-def show(df, name, decimals, pre, post, view, dark, cur="$", whole=False):
+def show(df, name, decimals, pre, post, view, dark, cur="$", whole=False, candles=False):
     """df columns: t (unix seconds), OI, Price, Change. The zoom is kept while `view` stays the same.
-    cur is the price currency; whole shows open interest in full, not as K or M."""
-    colors = (dict(ink="#efefef", faint="#9c9c9c", grid="#303030", bg="#191919", up="#0aac23", down="#eb6263", price="#d5d5d5",
+    cur is the price currency; whole shows open interest in full, not as K or M;
+    candles needs Open, High and Low columns too."""
+    colors = (dict(ink="#efefef", faint="#9c9c9c", grid="#303030", bg="#191919", up="#0aac23", down="#eb6263", price="#d5d5d5", oi="#338ced",
                    fill="rgba(10,172,35,.45)", fade="rgba(10,172,35,.04)") if dark else
-              dict(ink="#191919", faint="#666666", grid="#e2e2e2", bg="#ffffff", up="#008a17", down="#dc3c3d", price="#444444",
+              dict(ink="#191919", faint="#666666", grid="#e2e2e2", bg="#ffffff", up="#008a17", down="#dc3c3d", price="#444444", oi="#257de0",
                    fill="rgba(10,172,35,.42)", fade="rgba(10,172,35,.04)"))
     t = df["t"].astype(int).tolist()
     mount(key=f"chart_{view}", height="content", data={
         "id": view, "t": t, "oi": [float(f"{v:.8g}") for v in df["OI"]], "px": [float(f"{v:.8g}") for v in df["Price"]],
         "chg": [None if v != v else float(f"{v:.6g}") for v in df["Change"]], "name": name, "decimals": decimals,
-        "pre": pre, "post": post, "cur": cur, "whole": whole, "daily": len(t) > 1 and t[-1] - t[-2] >= 86400, "colors": colors})
+        "pre": pre, "post": post, "cur": cur, "whole": whole,
+        "ohlc": df[["Open", "Price", "Low", "High"]].astype(float).values.tolist() if candles else None, "daily": len(t) > 1 and t[-1] - t[-2] >= 86400, "colors": colors})
