@@ -1,8 +1,9 @@
-"""MCX crude oil options: total call and put open interest, from the Kotak Neo API, behind a PIN."""
+"""MCX crude oil: live futures price and open interest, and option totals, from the Kotak Neo API, behind a PIN."""
 import hmac
 import time
 from datetime import datetime, timedelta, timezone
 
+import pandas as pd
 import requests
 import streamlit as st
 
@@ -138,6 +139,45 @@ def totals(token, day):
     raise KotakError(f"option chain for {day}: " + "; ".join(seen))
 
 
+def rows_of(body):
+    x = body if isinstance(body, list) else body.get("data") or body.get("message") or []
+    return x if isinstance(x, list) else []
+
+
+@st.cache_data(ttl=1800, show_spinner=False)
+def contracts(token):
+    """{exchange token: (symbol, expiry, yesterday's open interest or None)} for every month of the future."""
+    body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="fut")
+    d = body.get("data") or body
+    out = {}
+    for x in d.get("fut") or []:
+        i = x.get("inst") or x.get("instrument") or {}
+        name = str(i.get("neoSymbol") or "")
+        if "|" in name:
+            out[name.split("|")[-1]] = (str(i.get("symbol") or name), str(i.get("expiryDt") or ""),
+                                        number(x.get("oi") or x.get("openInterest") or {}, "prev", "previous") or None)
+    if not out:
+        raise KotakError(f"no futures returned, fields: {keys(d)}")
+    return out
+
+
+@st.cache_data(ttl=9, show_spinner=False)
+def futures(token):
+    """One row per month with live price, volume and open interest, most traded first."""
+    months = contracts(token)
+    body = get(f"script-details/1.0/quotes/neosymbol/{','.join('mcx_fo|' + t for t in months)}/all", token)
+    out = []
+    for q in rows_of(body):
+        m = months.get(str(q.get("exchange_token") or q.get("instrument_token")))
+        price, oi = number(q, "ltp"), number(q, "open_int", "open_interest", "openInterest", "oi")
+        if m and price and oi is not None:
+            out.append({"symbol": m[0], "expiry": m[1], "price": price, "pct": number(q, "per_change"), "oi": oi, "prev": m[2],
+                        "volume": number(q, "last_volume", "volume") or 0, "traded": number(q, "lstup_time") or 0})
+    if not out:
+        raise KotakError(f"no futures prices sent, fields: {keys(rows_of(body)[0]) if rows_of(body) else keys(body)}")
+    return sorted(out, key=lambda x: -x["volume"]), time.time()
+
+
 def unlocked():
     if st.session_state.get("mcx_ok"):
         return True
@@ -145,7 +185,7 @@ def unlocked():
     if time.time() < s["locked_until"]:
         st.info("Too many wrong PINs. Try again in 10 minutes.")
         return False
-    typed = st.text_input("Enter PIN to see the totals", type="password", key="mcx_pin", max_chars=20, width=280)
+    typed = st.text_input("Enter PIN to see the figures", type="password", key="mcx_pin", max_chars=20, width=280)
     if not typed:
         return False
     if hmac.compare_digest(typed.strip().encode(), pin.encode()):
@@ -160,28 +200,67 @@ def unlocked():
     return False
 
 
-@st.fragment(run_every=60)
+def clock(t):
+    return f"{datetime.fromtimestamp(t, IST):%H:%M:%S}"
+
+
+def attempt(work):
+    """(result, None) or (None, a warning that is safe to show)."""
+    try:
+        return work(), None
+    except KotakError as e:
+        return None, f"Kotak data not available right now ({e})."
+    except Exception as e:
+        return None, f"Kotak data not available right now ({type(e).__name__})."
+
+
+def show_futures(rows):
+    top = rows[0]
+    gap = top["oi"] - top["prev"] if top["prev"] else None
+    with st.container(horizontal=True, gap="large"):
+        st.metric(f"Price, {top['symbol']}", f"₹{top['price']:,.0f}", None if top["pct"] is None else f"{top['pct']:+.2f}% today",
+                  width="content")
+        st.metric("Open interest", f"{top['oi']:,.0f}", None if gap is None else f"{gap:+,.0f} today", width="content")
+        st.metric("Volume today", f"{top['volume']:,.0f}", width="content")
+    df = pd.DataFrame([{"Contract": x["symbol"], "Expiry": x["expiry"], "Price": f"₹{x['price']:,.0f}",
+                        "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
+                        "Open interest": f"{x['oi']:,.0f}", "Volume today": f"{x['volume']:,.0f}"} for x in rows])
+    st.dataframe(df, hide_index=True, width="stretch")
+
+
+def show_options(d):
+    with st.container(horizontal=True, gap="large"):
+        st.metric("Total call OI", f"{d['call']:,.0f}", None if d["call_chg"] is None else f"{d['call_chg']:+,.0f} today",
+                  width="content")
+        st.metric("Total put OI", f"{d['put']:,.0f}", None if d["put_chg"] is None else f"{d['put_chg']:+,.0f} today",
+                  width="content")
+        st.metric("Put / call ratio", f"{d['put'] / d['call']:.2f}" if d["call"] else "n/a", width="content")
+
+
+@st.fragment(run_every=10)
 def section():
     token = secret("KOTAK_TOKEN")
     if not token or not secret("MCX_PIN"):
         return  # not set up: show nothing
+    st.header("MCX crude oil futures, live")
+    fut, problem = attempt(lambda: futures(token))
+    is_open = unlocked()
+    if problem:
+        st.warning(problem)
+    else:
+        rows, read = fut
+        if is_open:
+            show_futures(rows)
+        st.caption(f"{len(rows)} contract months, most traded today first: {rows[0]['symbol']}. Price in rupees per barrel, open "
+                   f"interest and volume as sent by Kotak. Last trade {clock(rows[0]['traded']) if rows[0]['traded'] else 'n/a'}, "
+                   f"read {clock(read)} IST, refreshes every 10 seconds while MCX is open.")
     st.header("MCX crude oil options")
-    try:
-        day = expiry(token, f"{datetime.now(IST):%Y-%m-%d}")
-        d = totals(token, day)
-    except KotakError as e:
-        st.warning(f"Kotak data not available right now ({e}).")
+    opt, problem = attempt(lambda: (day := expiry(token, f"{datetime.now(IST):%Y-%m-%d}"), totals(token, day)))
+    if problem:
+        st.warning(problem)
         return
-    except Exception as e:
-        st.warning(f"Kotak data not available right now ({type(e).__name__}).")
-        return
-    if unlocked():
-        with st.container(horizontal=True, gap="large"):
-            st.metric("Total call OI", f"{d['call']:,.0f}", None if d["call_chg"] is None else f"{d['call_chg']:+,.0f} today",
-                      width="content")
-            st.metric("Total put OI", f"{d['put']:,.0f}", None if d["put_chg"] is None else f"{d['put_chg']:+,.0f} today",
-                      width="content")
-            st.metric("Put / call ratio", f"{d['put'] / d['call']:.2f}" if d["call"] else "n/a", width="content")
+    day, d = opt
+    if is_open:
+        show_options(d)
     st.caption(f"{d['symbol']} options, expiry {datetime.strptime(day, '%Y-%m-%d'):%d %b %Y}, {d['calls']} call and "
-               f"{d['puts']} put strikes added up (lot {d['lot']}). From Kotak Neo, "
-               f"read {datetime.fromtimestamp(d['t'], IST):%H:%M:%S} IST, refreshes every minute.")
+               f"{d['puts']} put strikes added up (lot {d['lot']}). From Kotak Neo, read {clock(d['t'])} IST, refreshes every minute.")
