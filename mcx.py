@@ -18,7 +18,6 @@ import chart
 IST = timezone(timedelta(hours=5, minutes=30))
 # The account's own server is only known after a full login, which is not used here, so each is tried once.
 HOSTS = [f"https://{h}.kotaksecurities.com" for h in ("mis", "cis", "e21", "e22", "e41", "e43")]
-UNDERLYING = "CRUDEOIL"  # for the option totals
 FUTURES = {"GOLD": ("gold", "10 grams", "1 kg"), "SILVER": ("silver", "kg", "30 kg"),  # name, price is per, one lot is
            "CRUDEOIL": ("crude oil", "barrel", "100 barrels"), "NIFTY": ("Nifty", "", "")}
 SEGMENTS = {"mcx_fo": ("GOLD", "SILVER", "CRUDEOIL"), "nse_fo": ("NIFTY",)}
@@ -28,6 +27,7 @@ TRIES, LOCK = 8, 600  # wrong PINs allowed, seconds locked after that
 KEEP = 10 * 86400  # seconds of futures readings kept for the graph
 SAVED = os.path.join(tempfile.gettempdir(), "mcx_futures.json")  # on the app's own server, not public
 BARS = {"1m": 60, "5m": 300, "15m": 900, "1h": 3600}
+NIFTY_BARS = BARS | {"4h": 14400, "1d": 86400}
 
 
 class KotakError(Exception):
@@ -106,21 +106,22 @@ def quote_oi(token, symbols):
 
 
 @st.cache_data(ttl=3600, show_spinner=False)
-def expiry(token, today):
-    dates = get("market-data/1.0/watchlist/expiries", token, exchange="mcx_fo", underlying=UNDERLYING, instrument_type="option").get("expiries") or []
+def expiry(token, today, name="CRUDEOIL"):
+    """The next option expiry; for Nifty, which also has weekly ones, the monthly expiry of that month."""
+    dates = get("market-data/1.0/watchlist/expiries", token, exchange=SEGMENT[name], underlying=name, instrument_type="option").get("expiries") or []
     dates = sorted(d for d in dates if d >= today)
     if not dates:
         raise KotakError("no upcoming expiry returned")
-    return dates[0]
+    return max(d for d in dates if d[:7] == dates[0][:7]) if name == "NIFTY" else dates[0]
 
 
 @st.cache_data(ttl=55, show_spinner=False)
-def totals(token, day):
+def totals(token, day, name="CRUDEOIL"):
     """Sum of every strike. Kotak returns nothing if asked for too many, so this steps down until it answers."""
     seen = []
     for count in (500, 400, 300, 200, 150, 100, 80, 60, 40):
         try:
-            body = get("market-data/1.0/watchlist/option-chain", token, exchange="mcx_fo", underlying=UNDERLYING, expiry=day,
+            body = get("market-data/1.0/watchlist/option-chain", token, exchange=SEGMENT[name], underlying=name, expiry=day,
                        instrument_type="option", count=count)
         except KotakError as e:
             seen.append(f"{count}: {str(e)[-12:]}")
@@ -224,11 +225,11 @@ def to_lots(name, rows, sizes):
 
 @st.cache_data(ttl=600, show_spinner=False)
 def past(token, key):
-    """({minute: [open, high, low, close, open interest or None]}, problem) for the last 10 days of an NSE future."""
+    """({minute: [open, high, low, close, open interest or None]}, problem) for the last 4 weeks of an NSE future."""
     today = datetime.now(IST)
     try:
         body = get("market-data/1.0/historical/details", token, neosymbol=f"nse_fo|{key}", interval="1min",
-                   fromdate=f"{today - timedelta(days=10):%Y-%m-%d}", todate=f"{today:%Y-%m-%d}")
+                   fromdate=f"{today - timedelta(days=28):%Y-%m-%d}", todate=f"{today:%Y-%m-%d}")
         rows = (body.get("data") or {}).get("candles") or []
         out = {int(datetime.fromisoformat(x[0]).timestamp()) // 60 * 60:
                [*map(float, x[1:5]), float(x[6]) if len(x) > 6 and x[6] else None] for x in rows}
@@ -350,7 +351,7 @@ class Recorder:
         with self.lock:
             return min(self.data.get(key) or [0])
 
-    def bars(self, key, seconds, before=None):
+    def bars(self, key, seconds, before=None, most=1000):
         """before: readings from Kotak's own history, replaced by the ones recorded here where both exist."""
         with self.lock:
             x = sorted({**(before or {}), **self.data.get(key, {})}.items())
@@ -361,7 +362,7 @@ class Recorder:
         df = pd.DataFrame([(t, *v) for t, v in out.items()], columns=["t", "Open", "High", "Low", "Price", "OI"])
         df["OI"] = pd.to_numeric(df["OI"])
         df["Change"] = df["OI"].diff()
-        return df.tail(1000).reset_index(drop=True)
+        return (df.tail(most) if most else df).reset_index(drop=True)
 
 
 @st.cache_resource(show_spinner=False)
@@ -427,19 +428,34 @@ def nifty_past(top):
     """Kotak's own history for this contract, with open interest in lots."""
     seen, problem = past(secret("KOTAK_TOKEN"), top["key"])
     last = next((v[4] for _, v in sorted(seen.items(), reverse=True) if v[4]), None)
-    unit = min({1, top["unit"]}, key=lambda u: abs(math.log(last / u / top["oi"]))) if last and top["oi"] else 1
-    return {t: [*v[:4], v[4] and v[4] / unit] for t, v in seen.items()}, problem
+    unit = min({1, top["lot"]}, key=lambda u: abs(math.log(last / u / top["oi"]))) if last and top["oi"] else 1
+    out = {t: [*v[:4], v[4] and v[4] / unit] for t, v in seen.items()}
+    if out and not last:  # prices only: put the two closing figures Kotak does send at the end of their sessions
+        days = {}
+        for t in sorted(out):
+            days[f"{datetime.fromtimestamp(t, IST):%Y-%m-%d}"] = t
+        ends, now = sorted(days.items()), datetime.now(IST)
+        if ends[-1][0] == f"{now:%Y-%m-%d}" and f"{now:%H:%M}" < "15:30":
+            ends = ends[:-1] + [(ends[-1][0], None)]  # still trading: the live readings give today's
+        for (_, t), oi in zip(reversed(ends), (top["oi"], top["prev"])):
+            if t and oi:
+                out[t][4] = oi
+    return out, problem
 
 
-def show_graph(top, before=None, name="MCX price", decimals=0, cur="₹"):
+def show_graph(top):
     with st.container(horizontal=True, gap="large"):
         bar = st.segmented_control("Graph period", list(BARS), default="1m", key="mcx_bar", width="content") or "1m"
         candles = st.segmented_control("Price as", ["Line", "Candles"], default="Line", key="mcx_kind", width="content") == "Candles"
-    df = recorder().bars(top["key"], BARS[bar], before)
+    df = recorder().bars(top["key"], BARS[bar])
     if len(df) < 2:
         st.info("The graph starts from now, because Kotak sent no past data. It needs two readings: "
                 f"about {'a minute' if bar == '1m' else bar}.")
         return
+    draw(df, top, bar, candles, "MCX price", 0, "₹")
+
+
+def draw(df, top, bar, candles, name, decimals, cur):
     both = df.dropna(subset=["OI"])
     try:
         dark = st.context.theme.type == "dark"
@@ -473,6 +489,14 @@ def show_futures(rows):
                         "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
                         "Open interest, lots": f"{x['oi']:,.0f}", "Volume today, lots": f"{x['volume']:,.0f}"} for x in rows])
     st.dataframe(df, hide_index=True, width="stretch")
+
+
+def in_lots(d):
+    """NSE sends option open interest in units, so turn it into lots."""
+    lot = number(d, "lot") or 1
+    if d["call"] % lot or d["put"] % lot:
+        return d
+    return d | {k: d[k] if d[k] is None else d[k] / lot for k in ("call", "put", "call_chg", "put_chg")}
 
 
 def show_options(d):
@@ -527,12 +551,36 @@ def show_nifty(rows, before):
             f"<span style='font-size:clamp(3.2rem,9vw,5.5rem);font-weight:700;font-variant-numeric:tabular-nums'>{top['price']:,.1f}</span>"
             + ("" if top["pct"] is None else f"<span style='font-size:1.8rem;font-weight:600;color:{'#0a9a22' if up else '#e04b4c'}'>"
                f"{'▲' if up else '▼'} {top['pct']:+.2f}% today</span>") + "</div>")
+    tiles = st.container(horizontal=True, gap="large")
     with st.container(horizontal=True, gap="large"):
-        st.metric("Open interest, lots", f"{top['oi']:,.0f}", ("last session" if not top["live"] else None) if gap is None else
-                  f"{gap:+,.0f} ({gap / top['prev'] * 100:+.2f}%) today", width="content", delta_color="normal" if top["live"] else "off",
-                  delta_arrow="auto" if top["live"] else "off")
-        st.metric("Volume today, lots", f"{top['volume']:,.0f}", width="content")
-    show_graph(top, before, "Nifty future", 1, "")
+        bar = st.segmented_control("Period", list(NIFTY_BARS), default="15m", key="nifty_bar", width="content") or "15m"
+        candles = st.segmented_control("Price as", ["Line", "Candles"], default="Line", key="mcx_kind", width="content") == "Candles"
+    rec = recorder()
+    df, minutes = rec.bars(top["key"], NIFTY_BARS[bar], before), rec.bars(top["key"], 60, before, None).dropna(subset=["OI"])
+    both = df.dropna(subset=["OI"])
+
+    def change(hours):
+        """Percent and lots against the last reading at least that old, so over a night or weekend it uses the last close."""
+        old = minutes[minutes["t"] <= time.time() - hours * 3600]
+        if old.empty:
+            return "n/a", None
+        then = old["OI"].iloc[-1]
+        return f"{(top['oi'] / then - 1) * 100:+.2f}%", f"{top['oi'] - then:+,.0f} lots"
+
+    over = lambda x, k: "n/a" if len(x) < 2 else f"{(x[k].iloc[-1] / x[k].iloc[0] - 1) * 100:+.2f}%"
+    with tiles:
+        st.metric("Open interest, lots", f"{top['oi']:,.0f}", None if gap is None else f"{gap:+,.0f} ({gap / top['prev'] * 100:+.2f}%) on the day",
+                  width="content")
+        for hours in (4, 24):
+            value, lots = change(hours)
+            st.metric(f"OI change, {hours}h", value, lots, width="content")
+        st.metric("Volume, lots", f"{top['volume']:,.0f}", width="content")
+        st.metric("OI over the chart", over(both, "OI"), width="content")
+        st.metric("Price over the chart", over(df, "Price"), width="content")
+    if len(df) < 2:
+        st.info("The graph needs two readings. It fills in while NSE is open.")
+    else:
+        draw(df, top, bar, candles, "Nifty future", 1, "")
     df = pd.DataFrame([{"Contract": x["symbol"], "Expiry": x["expiry"], "Price": f"{x['price']:,.1f}",
                         "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
                         "Open interest, lots": f"{x['oi']:,.0f}", "Volume today, lots": f"{x['volume']:,.0f}"} for x in rows])
@@ -552,17 +600,29 @@ def nifty_page():
         st.warning(problem)
         return
     rows, read, unit = fut
-    top = rows[0] | {"unit": unit}
+    top = rows[0] | {"lot": rec.known["NIFTY"][2][0]}
     before, trouble = nifty_past(top)
     if is_open:
         show_nifty([top, *rows[1:]], before)
     with_oi = [t for t, v in before.items() if v[4]]
     source = (f"{len(before):,} past minutes from Kotak since {datetime.fromtimestamp(min(before), IST):%d %b %H:%M}, "
-              + (f"{len(with_oi):,} of them with open interest" if with_oi else "price only, so open interest builds up from live readings")
+              + (f"{len(with_oi):,} of them with open interest" if len(with_oi) > 2 else "prices only. Kotak sends no past open interest, so the "
+                 "line joins the last closing figures and fills in from live readings")
               if before else f"no past data from Kotak ({trouble})")
     traded = max(x["traded"] for x in rows)
     st.caption(f"{top['symbol']}, expiry {top['expiry']}; {len(rows)} contract months. It moves to the next month by itself after expiry. "
-               f"Price in index points, open interest and volume in lots of {unit:g}, from Kotak Neo. {shut(rows)}Last trade "
+               f"Price in index points, open interest and volume in lots of {top['lot']:g}, from Kotak Neo. {shut(rows)}Last trade "
                f"{f'{datetime.fromtimestamp(traded, IST):%d %b %H:%M:%S}' if traded else 'n/a'}, read {clock(read)} IST, refreshes every "
                f"10 seconds while NSE is open (9:15 to 15:30). Graph: {source}.")
+    st.header("Nifty options, monthly expiry")
+    token = secret("KOTAK_TOKEN")
+    opt, problem = attempt(lambda: (day := expiry(token, f"{datetime.now(IST):%Y-%m-%d}", "NIFTY"), in_lots(totals(token, day, "NIFTY"))))
+    if problem:
+        st.warning(problem)
+    else:
+        day, d = opt
+        if is_open:
+            show_options(d)
+        st.caption(f"Nifty options, expiry {datetime.strptime(day, '%Y-%m-%d'):%d %b %Y}, {d['calls']} call and {d['puts']} put strikes "
+                   f"added up, in lots of {d['lot']}. From Kotak Neo, read {clock(d['t'])} IST, refreshes every minute.")
     st.caption("Not investment advice.")

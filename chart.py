@@ -68,7 +68,7 @@ function options(d, c) {
       axis({ gridIndex: 0, position: "left", splitNumber: 5, axisLabel: { color: c.faint, fontSize: 13, formatter: tick } }),
       axis({ gridIndex: 1, position: "right", scale: false, splitNumber: 2, minInterval: d.whole ? 1 : 0, axisLabel: { color: c.faint, fontSize: 12, formatter: v => v ? short(v) : "0" } })],
     series: [
-      { name: "oi", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.oi, showSymbol: false, lineStyle: { color: oiInk, width: 2 }, itemStyle: { color: oiInk },
+      { name: "oi", type: "line", xAxisIndex: 0, yAxisIndex: 0, data: d.oi, showSymbol: false, connectNulls: true, lineStyle: { color: oiInk, width: 2 }, itemStyle: { color: oiInk },
         areaStyle: d.ohlc ? undefined : { origin: "start", color: { type: "linear", x: 0, y: 0, x2: 0, y2: 1, colorStops: [{ offset: 0, color: c.fill }, { offset: 1, color: c.fade }] } },
         markLine: lastOi == null ? undefined : tag(lastOi, money(lastOi), oiInk, "end") },
       Object.assign({ name: "px", xAxisIndex: 0, yAxisIndex: 1, markLine: tag(lastPx, price(lastPx), c.price, "start") }, d.ohlc ?
