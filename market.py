@@ -332,7 +332,10 @@ def load_oi(mkt, key, ex, period):
     px = price(mkt.coin, period)
     names = sorted({m[0] for m in markets(key, mkt.base, mkt.only).values()}, key=lambda n: (n not in mkt.exchanges, n))
     names = [n.replace("Huobi", "HTX") for n in names]
-    extra = " (perpetual futures, plus the quarterly ones Coinalyze shares)" if mkt.coin_unit else ""
+    extra = ""
+    if mkt.coin_unit:
+        count = [sum(ex in ("All", m[0]) for m in markets(key, mkt.base, mkt.only, d).values()) for d in (False, True)]
+        extra = f" ({count[0]} perpetual and {count[1]} dated futures contracts)"
     return coinalyze_oi(mkt, key, ex, period, px), px, (
         f"{', '.join(names[:-1])} and {names[-1]} added together, via Coinalyze{extra}. "
         f"Starts where {', '.join(mkt.exchanges)} all have data." if ex == "All" and len(names) > 1 else f"{ex}, via Coinalyze{extra}.")
@@ -349,12 +352,14 @@ def look_back(y, hours):
 def section_oi(mkt, key):
     st.header(f"{mkt.title} open interest and price")
     tiles = st.container(horizontal=True, gap="large")  # filled below, so the switches sit right above the chart
+    # Bitcoin and Ethereum open like the CoinGlass chart they are compared with: Binance, 1h, in coins, 500 bars.
+    ex0, period0 = (mkt.exchanges[0], "1h") if mkt.coin_unit else ("All", "15m")
     with st.container(horizontal=True, gap="large"):
-        ex = st.segmented_control("Exchange", list(dict.fromkeys(["All", *mkt.exchanges, "Hyperliquid"])), default="All",
-                                  key=f"{mkt.id}_oi_ex", width="content") or "All"
-        period = st.segmented_control("Period", list(PERIODS), default="15m", key=f"{mkt.id}_oi_period", width="content") or "15m"
-        coins = bool(mkt.coin_unit) and st.segmented_control("Unit", ["USD", mkt.coin_unit], default="USD",
-                                                             key=f"{mkt.id}_oi_unit", width="content") == mkt.coin_unit
+        ex = st.segmented_control("Exchange", list(dict.fromkeys(["All", *mkt.exchanges, "Hyperliquid"])), default=ex0,
+                                  key=f"{mkt.id}_oi_ex", width="content") or ex0
+        period = st.segmented_control("Period", list(PERIODS), default=period0, key=f"{mkt.id}_oi_period", width="content") or period0
+        coins = bool(mkt.coin_unit) and st.segmented_control("Unit", [mkt.coin_unit, "USD"], default=mkt.coin_unit,
+                                                             key=f"{mkt.id}_oi_unit", width="content") != "USD"
     try:
         oi, px, note = load_oi(mkt, key, ex, period)
         # look-backs always use 15-minute bars, whatever the chart shows
@@ -371,7 +376,7 @@ def section_oi(mkt, key):
         return
     df = pd.DataFrame({"t": oi.index, "OI": oi.values})
     df["Price"] = px.reindex(df["t"], method="nearest").values
-    df = df[df["t"] >= px.index[0]].reset_index(drop=True)
+    df = df[df["t"] >= px.index[0]].tail(500 if mkt.coin_unit else 1000).reset_index(drop=True)
     worth = df["OI"].iloc[-1] * df["Price"].iloc[-1]
     held = df["OI"].iloc[-1]
     if not coins:
