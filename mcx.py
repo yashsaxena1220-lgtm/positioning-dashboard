@@ -1,5 +1,6 @@
 """MCX gold, silver and crude oil and NSE Nifty: live futures price and open interest, and crude option totals, from Kotak, behind a PIN."""
 import hmac
+import io
 import json
 import math
 import os
@@ -46,7 +47,7 @@ def state():
     return {"host": None, "wrong": 0, "locked_until": 0}
 
 
-def get(path, token, **params):
+def get(path, token, literal=True, **params):
     """GET from the first Kotak server that answers. The path keeps its | and , as they are, as Kotak expects."""
     s, seen, label = state(), [], path.split("/")[-1]
     for host in [s["host"]] if s["host"] else HOSTS:
@@ -55,7 +56,8 @@ def get(path, token, **params):
             with requests.Session() as web:
                 req = web.prepare_request(requests.Request("GET", f"{host}/", params=params, headers={
                     "Authorization": token, "Content-Type": "application/x-www-form-urlencoded"}))
-                req.url = req.url.replace(f"{host}/", f"{host}/{path}", 1).replace("%7C", "|")
+                req.url = req.url.replace(f"{host}/", f"{host}/{path}", 1)
+                req.url = req.url.replace("%7C", "|") if literal else req.url
                 r = web.send(req, timeout=10)
         except requests.RequestException as e:
             seen.append(f"{name}: {type(e).__name__}")
@@ -156,6 +158,18 @@ def totals(token, day, name="CRUDEOIL"):
     raise KotakError(f"option chain for {day}: " + "; ".join(seen))
 
 
+def read_sheet(kind, since=0):
+    """Readings saved every 5 minutes in the private Google Sheet: t, id, px, oi. Errors never show the link or its key."""
+    try:
+        r = requests.get(secret("SHEET_URL"), params={"key": secret("SHEET_KEY"), "set": kind, "since": int(since)}, timeout=40)
+    except requests.RequestException as e:
+        raise KotakError(f"Google Sheet: {type(e).__name__}")
+    if not r.text.startswith("t,id,px,oi"):
+        raise KotakError("Google Sheet: wrong SHEET_KEY" if r.text.strip() == "denied" else
+                         f"Google Sheet: not the readings page ({r.status_code}). Check SHEET_URL and that access is set to Anyone")
+    return pd.read_csv(io.StringIO(r.text), dtype={"id": str})
+
+
 def rows_of(body):
     x = body if isinstance(body, list) else body.get("data") or body.get("message") or []
     return x if isinstance(x, list) else []
@@ -246,6 +260,7 @@ class Recorder:
     def __init__(self, token):
         self.token, self.lock, self.polling = token, threading.Lock(), threading.Lock()
         self.data, self.latest, self.problem, self.known, self.saved = {}, {}, {}, {}, 0
+        self.sheet, self.sheet_note, self.sheet_due = {}, "", 0  # {contract: {minute: (price, open interest as Kotak sends it)}}
         try:
             with open(SAVED) as f:  # {contract: {minute: [open, high, low, close, open interest]}}
                 self.data = {k: {int(t): v if len(v) == 5 else [v[0]] * 4 + [v[1]] for t, v in x.items()}
@@ -322,12 +337,39 @@ class Recorder:
                     due[seg] = began + 30  # Kotak unreachable: try again
                     for name in names:
                         self.problem[name] = str(e) if isinstance(e, KotakError) else type(e).__name__
+            if secret("SHEET_URL") and time.time() > self.sheet_due:
+                self.pull()
             try:
                 if time.time() - self.saved > 60:
                     self.save()
             except OSError:
                 pass
             time.sleep(1)
+
+    def pull(self):
+        """Fetches the readings the Google Sheet has saved since the last look."""
+        self.sheet_due = time.time() + 300
+        newest = max((max(x) for x in self.sheet.values()), default=0)
+        try:
+            for x in read_sheet("kotak", newest and newest - 600).itertuples():
+                self.sheet.setdefault(x.id, {})[int(x.t)] = (float(x.px), float(x.oi))
+            old = time.time() - 30 * 86400
+            self.sheet = {k: y for k, x in self.sheet.items() if (y := {t: v for t, v in x.items() if t >= old})}
+            count = sum(map(len, self.sheet.values()))
+            self.sheet_note = f"Google Sheet connected, {count:,} saved readings"
+        except KotakError as e:
+            self.sheet_note = str(e)
+        except Exception as e:
+            self.sheet_note = f"Google Sheet: {type(e).__name__}"
+
+    def stored(self, name, top):
+        """{minute: [open, high, low, close, open interest in lots]} from the Google Sheet for this contract."""
+        x = self.sheet.get(top["key"]) or {}
+        if not x or not top["oi"]:
+            return {}
+        a, b = self.known[name][2]  # Kotak's figures are in units or lots; the size nearest to today's tells which
+        unit = min({1, a, b, a * b}, key=lambda u: abs(math.log(x[max(x)][1] / u / top["oi"])))
+        return {t: [px, px, px, px, oi / unit] for t, (px, oi) in x.items()}
 
     def current(self, name):
         """(rows with the main month first, time read, units in a lot)."""
@@ -420,6 +462,16 @@ def meaning(price, oi):
             (False, False): "Price down, OI down: longs are closing."}[price > 0, oi > 0]
 
 
+@st.cache_data(ttl=3600, show_spinner=False)
+def probe(token, key):
+    """Google's servers can only send | as %7C, so check that Kotak accepts that before relying on it."""
+    try:
+        ok = bool(rows_of(get(f"script-details/1.0/quotes/neosymbol/mcx_fo%7C{key}/all", token, literal=False)))
+    except KotakError as e:
+        return f"Google Sheet not connected (link check failed: {e})"
+    return f"Google Sheet not connected (link check {'passed' if ok else 'empty'})"
+
+
 def shut(rows):
     return "" if rows[0]["live"] else "Market shut: open interest is from the last session. "
 
@@ -443,11 +495,11 @@ def nifty_past(top):
     return out, problem
 
 
-def show_graph(top):
+def show_graph(top, before=None):
     with st.container(horizontal=True, gap="large"):
         bar = st.segmented_control("Graph period", list(BARS), default="1m", key="mcx_bar", width="content") or "1m"
         candles = st.segmented_control("Price as", ["Line", "Candles"], default="Line", key="mcx_kind", width="content") == "Candles"
-    df = recorder().bars(top["key"], BARS[bar])
+    df = recorder().bars(top["key"], BARS[bar], before)
     if len(df) < 2:
         st.info("The graph starts from now, because Kotak sent no past data. It needs two readings: "
                 f"about {'a minute' if bar == '1m' else bar}.")
@@ -474,7 +526,7 @@ def draw(df, top, bar, candles, name, decimals, cur):
                "reading of price and OI, not advice.")
 
 
-def show_futures(rows):
+def show_futures(rows, before=None):
     top = rows[0]
     gap = top["oi"] - top["prev"] if top["prev"] else None
     with st.container(horizontal=True, gap="large"):
@@ -484,7 +536,7 @@ def show_futures(rows):
                   f"{gap:+,.0f} ({gap / top['prev'] * 100:+.2f}%) today", width="content", delta_color="normal" if top["live"] else "off",
                   delta_arrow="auto" if top["live"] else "off")
         st.metric("Volume today, lots", f"{top['volume']:,.0f}", width="content")
-    show_graph(top)
+    show_graph(top, before)
     df = pd.DataFrame([{"Contract": x["symbol"], "Expiry": x["expiry"], "Price": f"₹{x['price']:,.0f}",
                         "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
                         "Open interest, lots": f"{x['oi']:,.0f}", "Volume today, lots": f"{x['volume']:,.0f}"} for x in rows])
@@ -521,13 +573,14 @@ def section(name, options=False):
         st.warning(problem)
     else:
         rows, read, unit = fut
+        before = rec.stored(name, rows[0])
         if is_open:
-            show_futures(rows)
-        start_at = rec.first(rows[0]["key"])
+            show_futures(rows, before)
+        start_at = min([t for t in (rec.first(rows[0]["key"]), min(before, default=0)) if t], default=0)
         st.caption(f"{len(rows)} contract months, most traded today first: {rows[0]['symbol']}. Price in rupees per {per}, open "
                    f"interest and volume in lots of {lot}, from Kotak (its figures divided by {unit:g}). {shut(rows)}Last trade "
                    f"{clock(rows[0]['traded']) if rows[0]['traded'] else 'n/a'}, read {clock(read)} IST, refreshes every 10 seconds "
-                   f"while MCX is open. Graph history: {f'since {datetime.fromtimestamp(start_at, IST):%d %b %H:%M}' if start_at else 'none yet'}.")
+                   f"while MCX is open. Graph history: {f'since {datetime.fromtimestamp(start_at, IST):%d %b %H:%M}' if start_at else 'none yet'}. {rec.sheet_note or probe(token, rows[0]['key'])}.")
     if not options:
         return
     st.header("MCX crude oil options")
@@ -602,6 +655,8 @@ def nifty_page():
     rows, read, unit = fut
     top = rows[0] | {"lot": rec.known["NIFTY"][2][0]}
     before, trouble = nifty_past(top)
+    for t, v in rec.stored("NIFTY", top).items():  # Kotak's own candles, with the open interest the sheet has saved
+        before[t] = [*before[t][:4], v[4]] if t in before else v
     if is_open:
         show_nifty([top, *rows[1:]], before)
     with_oi = [t for t, v in before.items() if v[4]]
@@ -613,7 +668,7 @@ def nifty_page():
     st.caption(f"{top['symbol']}, expiry {top['expiry']}; {len(rows)} contract months. It moves to the next month by itself after expiry. "
                f"Price in index points, open interest and volume in lots of {top['lot']:g}, from Kotak Neo. {shut(rows)}Last trade "
                f"{f'{datetime.fromtimestamp(traded, IST):%d %b %H:%M:%S}' if traded else 'n/a'}, read {clock(read)} IST, refreshes every "
-               f"10 seconds while NSE is open (9:15 to 15:30). Graph: {source}.")
+               f"10 seconds while NSE is open (9:15 to 15:30). Graph: {source}. {rec.sheet_note or 'Google Sheet not connected'}.")
     st.header("Nifty options, monthly expiry")
     token = secret("KOTAK_TOKEN")
     opt, problem = attempt(lambda: (day := expiry(token, f"{datetime.now(IST):%Y-%m-%d}", "NIFTY"), in_lots(totals(token, day, "NIFTY"))))

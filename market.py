@@ -190,7 +190,29 @@ def hl_samples(coin):
 
 @st.cache_data(ttl=300, show_spinner=False)
 def recorded(market_id):
-    """Readings saved every 15 minutes by .github/workflows/record.yml."""
+    """Readings saved outside this app: every 5 minutes in the Google Sheet, and the older ones on GitHub."""
+    found = []
+    for read in (from_github, from_sheet):
+        try:
+            found.append(read(market_id))
+        except Exception:
+            pass  # the other source still counts
+    return pd.concat(found) if found else pd.DataFrame(columns=["t", "oi", "px"], dtype=float)
+
+
+@st.cache_data(ttl=280, show_spinner=False)
+def sheet_readings():
+    return mcx.read_sheet("hl")
+
+
+def from_sheet(market_id):
+    if not mcx.secret("SHEET_URL"):
+        return pd.DataFrame(columns=["t", "oi", "px"], dtype=float)
+    x = sheet_readings()
+    return x[x["id"] == market_id][["t", "oi", "px"]].astype(float)
+
+
+def from_github(market_id):
     r = requests.get(f"{RECORDED}{market_id}_oi.csv", timeout=20)
     if r.status_code == 404:  # nothing saved yet
         return pd.DataFrame(columns=["t", "oi", "px"], dtype=float)
