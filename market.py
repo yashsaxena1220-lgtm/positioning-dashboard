@@ -12,6 +12,7 @@ import streamlit as st
 import chart
 import display
 import mcx
+import micro
 
 IST = timezone(timedelta(hours=5, minutes=30))
 CA = "https://api.coinalyze.net/v1"
@@ -63,6 +64,7 @@ class Market:
     liquidations: bool = False  # show the liquidations table
     mcx_options: bool = False  # show MCX option totals
     mcx_name: str = ""  # MCX future to show
+    micro: bool = False  # show the CME micro contract's daily volume and OI
     only: tuple = ()  # count just these exchanges; empty means every one with data
     report: tuple = COMMODITY  # which CFTC report covers it
     coin_unit: str = ""  # offer this unit beside USD
@@ -77,7 +79,7 @@ SILVER = Market("silver", "Silver", "Silver price", "XAG", ("Binance", "OKX", "B
                 mcx_name="SILVER")
 WTI = Market("wti", "WTI crude oil (WTIOIL)", "WTI price", "WTIOIL", ("Kraken", "Deribit"), "CL", "xyz:CL", "https://app.hyperliquid.xyz/trade/xyz:WTIOIL",
              "067651", "NYMEX WTI crude", "https://www.cmegroup.com/markets/energy/crude-oil/light-sweet-crude.volume.html",
-             2, 1, "22 Dec 2026", mcx_options=True, mcx_name="CRUDEOIL")
+             2, 1, "22 Dec 2026", mcx_options=True, mcx_name="CRUDEOIL", micro=True)
 
 BTC = Market("btc", "Bitcoin", "BTC price", "BTC", ("Binance", "Bybit", "Hyperliquid"), "BTC", "BTC",
              "https://app.hyperliquid.xyz/trade/BTC", "133741", "CME Bitcoin",
@@ -596,4 +598,6 @@ def render(mkt, key):
             st.fragment(ls, run_every=300)()
     with futures.container():
         section_cme(mkt)
+        if mkt.micro:
+            micro.section()
         st.caption("Not investment advice.")
