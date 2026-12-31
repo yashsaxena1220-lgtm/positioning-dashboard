@@ -5,6 +5,7 @@ Needs COINALYZE_API_KEY in Streamlit secrets.
 """
 import streamlit as st
 
+import display
 import market
 import mcx
 
@@ -20,8 +21,12 @@ def ca_key():
 
 PAGES = {"Gold": market.GOLD, "Silver": market.SILVER, "Crude oil": market.WTI, "Bitcoin": market.BTC, "Ethereum": market.ETH}
 
+display.style()
 st.title("Positioning Dashboard")
-view = st.segmented_control("Market", [*PAGES, "Nifty"], default="Gold", label_visibility="collapsed") or "Gold"
+with st.container(horizontal=True, horizontal_alignment="distribute", vertical_alignment="center", key="topbar"):
+    view = st.segmented_control("Market", [*PAGES, "Nifty"], default="Gold", label_visibility="collapsed", key="page",
+                                bind="query-params") or "Gold"
+    display.buttons()
 if view in PAGES:
     market.render(PAGES[view], ca_key())
 else:

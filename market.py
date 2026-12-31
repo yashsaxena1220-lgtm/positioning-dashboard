@@ -10,6 +10,7 @@ import requests
 import streamlit as st
 
 import chart
+import display
 import mcx
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -275,15 +276,8 @@ def cme(report, code):
 
 
 # ---------------- charts ----------------
-def dark():
-    try:
-        return st.context.theme.type == "dark"
-    except Exception:
-        return False
-
-
 def palette():
-    hues = ["#338ced", "#e76624", "#00a888", "#d28e05"] if dark() else ["#257de0", "#f47230", "#00b894", "#f2a600"]
+    hues = ["#6fb1ff", "#ff9a5c", "#2dd4a7", "#ffc53d"] if display.dark() else ["#1747d1", "#d9480f", "#00806a", "#8a6100"]
     return dict(zip(SERIES, hues))
 
 
@@ -317,10 +311,10 @@ def line(df, y, axis, tip_fmt, height=200, zero=False, color=None):
     c = color or palette()["Binance"]
     tip = [alt.Tooltip("Time:T", format="%d %b %Y %H:%M"), alt.Tooltip(f"{y}:Q", format=tip_fmt)]
     return alt.layer(
-        base.mark_line(strokeWidth=2, color=c).encode(y=enc),
+        base.mark_line(strokeWidth=3, color=c).encode(y=enc),
         base.mark_rule(color="#888").encode(opacity=alt.condition(hover, alt.value(.6), alt.value(0)), tooltip=tip)
         .add_params(hover),
-        base.mark_point(size=70, filled=True, color=c).encode(
+        base.mark_point(size=110, filled=True, color=c).encode(
             y=enc, opacity=alt.condition(hover, alt.value(1), alt.value(0)), tooltip=tip),
     ).properties(height=height)
 
@@ -329,7 +323,7 @@ def ls_chart(df):
     d = df.assign(Time=to_time(df["t"].values, "s").values)
     d["Time"] = pd.to_datetime(d["Time"], utc=True).dt.tz_convert(IST)
     pal, names = palette(), [n for n in SERIES if n in set(d["Exchange"])]
-    lines = alt.Chart(d).mark_line(strokeWidth=2, point=alt.OverlayMarkDef(size=60, opacity=0)).encode(
+    lines = alt.Chart(d).mark_line(strokeWidth=3, point=alt.OverlayMarkDef(size=60, opacity=0)).encode(
         x=time_axis(), y=alt.Y("Long %:Q", scale=alt.Scale(zero=False), axis=alt.Axis(title=None, format=".0f",
                                                                                  labelExpr="datum.label + '%'")),
         color=alt.Color("Exchange:N", scale=alt.Scale(domain=names, range=[pal[n] for n in names]),
@@ -342,7 +336,9 @@ def ls_chart(df):
 
 
 def show(chart):
-    st.altair_chart(chart, width="stretch")
+    k, ink = display.size(), "#e6e8ee" if display.dark() else "#2b2b2b"
+    st.altair_chart(chart.configure_axis(labelFontSize=14 * k, labelColor=ink, gridColor="#383734" if display.dark() else "#e4e4e4")
+                    .configure_legend(labelFontSize=15 * k, labelColor=ink, symbolSize=160 * k), width="stretch")
 
 
 # ---------------- sections ----------------
@@ -419,8 +415,8 @@ def section_oi(mkt, key):
         st.metric(mkt.price, f"${last['Price']:,.{mkt.decimals}f}", None if then is None else f"{pct(now, then)} 24h", width="content")
         st.metric("OI over the chart", pct(last["OI"], first["OI"]), width="content")
         st.metric("Price over the chart", pct(last["Price"], first["Price"]), width="content")
-    chart.show(df, mkt.price, mkt.decimals, pre, post, f"{mkt.id}_{ex}_{period}_{'coin' if coins else 'usd'}", dark())
-    st.caption(note + " Green area = open interest, right axis. Line = Hyperliquid price, left axis. Bars = change in "
+    chart.show(df, mkt.price, mkt.decimals, pre, post, f"{mkt.id}_{ex}_{period}_{'coin' if coins else 'usd'}", display.dark())
+    st.caption(note + " Green area = open interest, right axis. Blue line = Hyperliquid price, left axis. Bars = change in "
                "open interest per period. Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click.")
 
 
@@ -432,7 +428,7 @@ def live_price(mkt):
         st.caption("Live price not reachable right now, retrying.")
         return
     up = d["chg"] >= 0
-    color = ("#0aac23" if up else "#eb6263") if dark() else ("#008a17" if up else "#dc3c3d")
+    color = ("#0aac23" if up else "#eb6263") if display.dark() else ("#008a17" if up else "#dc3c3d")
     st.html(f"<div style='font-size:1.3rem;font-weight:600'>{mkt.title}, live price</div>"
             f"<div style='display:flex;flex-wrap:wrap;align-items:baseline;column-gap:22px;line-height:1.15'>"
             f"<span style='font-size:clamp(3.2rem,9vw,5.5rem);font-weight:700;font-variant-numeric:tabular-nums'>"
@@ -451,7 +447,7 @@ def section_liquidations(mkt, key):
     if rows.empty:
         st.info("No liquidation data returned.")
         return
-    green, red, edge = ("#0aac23", "#eb6263", "#3a3a3a") if dark() else ("#008a17", "#dc3c3d", "#dcdcdc")
+    green, red, edge = ("#0aac23", "#eb6263", "#3a3a3a") if display.dark() else ("#008a17", "#dc3c3d", "#dcdcdc")
 
     def card(hours):
         x = rows[rows["t"] >= time.time() - hours * 3600]
@@ -539,12 +535,10 @@ def section_cme(mkt):
              f"{cur['open_interest_all'] - prev['open_interest_all']:+,.0f} vs last report")
     c.metric("Positions as of", f"{cur['Date']:%d %b %Y}", f"previous {prev['Date']:%d %b %Y}",
              delta_color="off", delta_arrow="off")
-    st.dataframe(pd.DataFrame([{
-        "Trader group": g, "Long": cur[lo], "Short": cur[sh], "Net": cur[lo] - cur[sh],
-        "Net change": (cur[lo] - cur[sh]) - (prev[lo] - prev[sh]), "L/S": cur[lo] / cur[sh] if cur[sh] else None}
-        for g, (lo, sh) in groups.items()]), hide_index=True, width="stretch",
-        column_config={k: st.column_config.NumberColumn(format="localized") for k in ("Long", "Short", "Net", "Net change")}
-        | {"L/S": st.column_config.NumberColumn(format="%.2f")})
+    st.table(pd.DataFrame([{
+        "Trader group": g, "Long": f"{cur[lo]:,.0f}", "Short": f"{cur[sh]:,.0f}", "Net": f"{cur[lo] - cur[sh]:,.0f}",
+        "Net change": f"{(cur[lo] - cur[sh]) - (prev[lo] - prev[sh]):+,.0f}", "L/S": f"{cur[lo] / cur[sh]:.2f}" if cur[sh] else "n/a"}
+        for g, (lo, sh) in groups.items()]), hide_index=True)
     years = {"1Y": 1, "5Y": 5, "All": 100}
     pick = st.segmented_control("Range", list(years), default="1Y", key=f"{mkt.id}_cme_range", label_visibility="collapsed") or "1Y"
     d = df[df["Date"] >= cur["Date"] - pd.Timedelta(days=min(365 * years[pick], 36500))]

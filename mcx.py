@@ -15,6 +15,7 @@ import requests
 import streamlit as st
 
 import chart
+import display
 
 IST = timezone(timedelta(hours=5, minutes=30))
 # The account's own server is only known after a full login, which is not used here, so each is tried once.
@@ -509,18 +510,14 @@ def show_graph(top, before=None):
 
 def draw(df, top, bar, candles, name, decimals, cur):
     both = df.dropna(subset=["OI"])
-    try:
-        dark = st.context.theme.type == "dark"
-    except Exception:
-        dark = False
-    chart.show(df, name, decimals, "", " lots", f"mcx_{top['key']}_{bar}", dark, cur=cur, whole=True, candles=candles)
+    chart.show(df, name, decimals, "", " lots", f"mcx_{top['key']}_{bar}", display.dark(), cur=cur, whole=True, candles=candles)
     if len(both) > 1:
         a, b = both.iloc[0], both.iloc[-1]
         st.markdown(f"**{meaning(b['Price'] - a['Price'], b['OI'] - a['OI'])}** Over this graph: price "
                     f"{(b['Price'] / a['Price'] - 1) * 100:+.2f}%, OI {b['OI'] - a['OI']:+,.0f} lots, since "
                     f"{datetime.fromtimestamp(a['t'], IST):%d %b %H:%M}.")
-    look = ("Blue line = open interest, right axis. Candles = price, left axis, built from a reading every 10 seconds, so very "
-            "quick spikes can be missed." if candles else "Green area = open interest, right axis. Line = price, left axis.")
+    look = ("Purple line = open interest, right axis. Candles = price, left axis, built from a reading every 10 seconds, so very "
+            "quick spikes can be missed." if candles else "Green area = open interest, right axis. Blue line = price, left axis.")
     st.caption(look + " Bars = change in open interest per period. "
                "Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click. The sentence above is the usual textbook "
                "reading of price and OI, not advice.")
@@ -540,7 +537,7 @@ def show_futures(rows, before=None):
     df = pd.DataFrame([{"Contract": x["symbol"], "Expiry": x["expiry"], "Price": f"₹{x['price']:,.0f}",
                         "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
                         "Open interest, lots": f"{x['oi']:,.0f}", "Volume today, lots": f"{x['volume']:,.0f}"} for x in rows])
-    st.dataframe(df, hide_index=True, width="stretch")
+    st.table(df, hide_index=True)
 
 
 def in_lots(d):
@@ -637,7 +634,7 @@ def show_nifty(rows, before):
     df = pd.DataFrame([{"Contract": x["symbol"], "Expiry": x["expiry"], "Price": f"{x['price']:,.1f}",
                         "Change today": "n/a" if x["pct"] is None else f"{x['pct']:+.2f}%",
                         "Open interest, lots": f"{x['oi']:,.0f}", "Volume today, lots": f"{x['volume']:,.0f}"} for x in rows])
-    st.dataframe(df, hide_index=True, width="stretch")
+    st.table(df, hide_index=True)
 
 
 @st.fragment(run_every=10)
