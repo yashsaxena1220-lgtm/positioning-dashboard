@@ -517,7 +517,7 @@ def draw(df, top, bar, candles, name, decimals, cur):
                     f"{(b['Price'] / a['Price'] - 1) * 100:+.2f}%, OI {b['OI'] - a['OI']:+,.0f} lots, since "
                     f"{datetime.fromtimestamp(a['t'], IST):%d %b %H:%M}.")
     look = ("Purple line = open interest, right axis. Candles = price, left axis, built from a reading every 10 seconds, so very "
-            "quick spikes can be missed." if candles else "Green area = open interest, right axis. Blue line = price, left axis.")
+            "quick spikes can be missed." if candles else "Green area = open interest, right axis. Red line = price, left axis.")
     st.caption(look + " Bars = change in open interest per period. "
                "Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click. The sentence above is the usual textbook "
                "reading of price and OI, not advice.")

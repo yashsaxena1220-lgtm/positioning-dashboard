@@ -416,7 +416,7 @@ def section_oi(mkt, key):
         st.metric("OI over the chart", pct(last["OI"], first["OI"]), width="content")
         st.metric("Price over the chart", pct(last["Price"], first["Price"]), width="content")
     chart.show(df, mkt.price, mkt.decimals, pre, post, f"{mkt.id}_{ex}_{period}_{'coin' if coins else 'usd'}", display.dark())
-    st.caption(note + " Green area = open interest, right axis. Blue line = Hyperliquid price, left axis. Bars = change in "
+    st.caption(note + " Green area = open interest, right axis. Red line = Hyperliquid price, left axis. Bars = change in "
                "open interest per period. Zoom: scroll over the chart or pinch. Move: drag. Reset: double-click.")
 
 

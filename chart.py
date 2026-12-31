@@ -130,9 +130,9 @@ def show(df, name, decimals, pre, post, view, dark, cur="$", whole=False, candle
     """df columns: t (unix seconds), OI, Price, Change. The zoom is kept while `view` stays the same.
     cur is the price currency; whole shows open interest in full, not as K or M;
     candles needs Open, High and Low columns too."""
-    colors = (dict(ink="#ffffff", faint="#d6d5d1", grid="#383734", bg="#171614", up="#22c55e", down="#ff6b6b", price="#6fb1ff", oi="#c792ff",
+    colors = (dict(ink="#ffffff", faint="#d6d5d1", grid="#383734", bg="#171614", up="#22c55e", down="#ff6b6b", price="#ff4d4d", oi="#c792ff",
                    fill="rgba(34,197,94,.30)", fade="rgba(34,197,94,.02)") if dark else
-              dict(ink="#111111", faint="#3f3f3f", grid="#e4e4e4", bg="#ffffff", up="#008a17", down="#d62f30", price="#1747d1", oi="#7c3aed",
+              dict(ink="#111111", faint="#3f3f3f", grid="#e4e4e4", bg="#ffffff", up="#008a17", down="#d62f30", price="#e01020", oi="#7c3aed",
                    fill="rgba(0,138,23,.24)", fade="rgba(0,138,23,.02)"))
     t = df["t"].astype(int).tolist()
     mount(key=f"chart_{view}", height="content", data={
